@@ -1,0 +1,365 @@
+diff --git a/arch/x86/kvm/vmx/common.h b/arch/x86/kvm/vmx/common.h
+index 412d0829d7a21777c5969ba27293721e9aa3d1c5..fe480f7cf55e885b3c40b3afeeae5c45e776011f 100644
+--- a/arch/x86/kvm/vmx/common.h
++++ b/arch/x86/kvm/vmx/common.h
+@@ -112,7 +112,7 @@ static inline void kvm_vcpu_trigger_posted_interrupt(struct kvm_vcpu *vcpu,
+ 						     int pi_vec)
+ {
+ #ifdef CONFIG_SMP
+-	if (vcpu->mode == IN_GUEST_MODE) {
++	if (kvm_vcpu_mode(vcpu) == IN_GUEST_MODE) {
+ 		/*
+ 		 * The vector of the virtual has already been set in the PIR.
+ 		 * Send a notification event to deliver the virtual interrupt
+diff --git a/arch/x86/kvm/vmx/main.c b/arch/x86/kvm/vmx/main.c
+index dbebddf648be738db9e77ff4ab0b79651e75f8a9..24663bfc14b81a63e7028def77d1ce80a1b14a14 100644
+--- a/arch/x86/kvm/vmx/main.c
++++ b/arch/x86/kvm/vmx/main.c
+@@ -207,6 +207,15 @@ static void vt_recalc_intercepts(struct kvm_vcpu *vcpu)
+ 	vmx_recalc_intercepts(vcpu);
+ }
+ 
++static int vt_update_hv_reg_intercepts(struct kvm_vcpu *vcpu)
++{
++	/* TDX doesn't allow descriptor-table loads to be intercepted. */
++	if (is_td_vcpu(vcpu))
++		return -EINVAL;
++
++	return vmx_update_hv_reg_intercepts(vcpu);
++}
++
+ static int vt_complete_emulated_msr(struct kvm_vcpu *vcpu, int err)
+ {
+ 	if (is_td_vcpu(vcpu))
+@@ -812,6 +821,15 @@ static void vt_cancel_hv_timer(struct kvm_vcpu *vcpu)
+ }
+ #endif
+ 
++static int vt_mce_allowed(struct kvm_vcpu *vcpu)
++{
++	if (is_td_vcpu(vcpu))
++		return 0;
++
++	return vmx_mce_allowed(vcpu);
++}
++
++
+ static void vt_setup_mce(struct kvm_vcpu *vcpu)
+ {
+ 	if (is_td_vcpu(vcpu))
+@@ -867,7 +885,8 @@ static int vt_gmem_max_mapping_level(struct kvm *kvm, kvm_pfn_t pfn,
+ 	 BIT(APICV_INHIBIT_REASON_BLOCKIRQ) |			\
+ 	 BIT(APICV_INHIBIT_REASON_PHYSICAL_ID_ALIASED) |	\
+ 	 BIT(APICV_INHIBIT_REASON_APIC_ID_MODIFIED) |		\
+-	 BIT(APICV_INHIBIT_REASON_APIC_BASE_MODIFIED))
++	 BIT(APICV_INHIBIT_REASON_APIC_BASE_MODIFIED) |	\
++	 BIT(APICV_INHIBIT_REASON_PLANES))
+ 
+ struct kvm_x86_ops vt_x86_ops __initdata = {
+ 	.name = KBUILD_MODNAME,
+@@ -945,6 +964,7 @@ struct kvm_x86_ops vt_x86_ops __initdata = {
+ 	.cancel_injection = vt_op(cancel_injection),
+ 	.interrupt_allowed = vt_op(interrupt_allowed),
+ 	.nmi_allowed = vt_op(nmi_allowed),
++	.mce_allowed = vt_op(mce_allowed),
+ 	.get_nmi_mask = vt_op(get_nmi_mask),
+ 	.set_nmi_mask = vt_op(set_nmi_mask),
+ 	.enable_nmi_window = vt_op(enable_nmi_window),
+@@ -1007,6 +1027,7 @@ struct kvm_x86_ops vt_x86_ops __initdata = {
+ 
+ 	.check_emulate_instruction = vt_op(check_emulate_instruction),
+ 	.apic_init_signal_blocked = vt_op(apic_init_signal_blocked),
++	.update_hv_reg_intercepts = vt_op(update_hv_reg_intercepts),
+ 	.migrate_timers = vmx_migrate_timers,
+ 
+ 	.recalc_intercepts = vt_op(recalc_intercepts),
+@@ -1020,7 +1041,11 @@ struct kvm_x86_ops vt_x86_ops __initdata = {
+ 	.vcpu_mem_enc_ioctl = vt_op_tdx_only(vcpu_mem_enc_ioctl),
+ 	.vcpu_mem_enc_unlocked_ioctl = vt_op_tdx_only(vcpu_mem_enc_unlocked_ioctl),
+ 
+-	.gmem_max_mapping_level = vt_op_tdx_only(gmem_max_mapping_level)
++	.gmem_max_mapping_level = vt_op_tdx_only(gmem_max_mapping_level),
++
++	.alloc_plane = x86_alloc_plane,
++	.free_plane = x86_free_plane,
++	.max_planes = kvm_x86_default_max_planes,
+ };
+ 
+ struct kvm_x86_init_ops vt_init_ops __initdata = {
+diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+index 3fe88f29be7a94559f4e081f06e44c752a0c96dc..de5d72502e70c17ea62a0599b357da1f039d2984 100644
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -5142,6 +5142,7 @@ void __nested_vmx_vmexit(struct kvm_vcpu *vcpu, u32 vm_exit_reason,
+ 	 * Update any VMCS fields that might have changed while vmcs02 was the
+ 	 * active VMCS.  The tracking is per-vCPU, not per-VMCS.
+ 	 */
++	vmx_update_hv_reg_intercepts(vcpu);
+ 	vmcs_write32(VM_EXIT_MSR_STORE_COUNT, vmx->msr_autostore.nr);
+ 	vmcs_write32(VM_EXIT_MSR_LOAD_COUNT, vmx->msr_autoload.host.nr);
+ 	vmcs_write32(VM_ENTRY_MSR_LOAD_COUNT, vmx->msr_autoload.guest.nr);
+diff --git a/arch/x86/kvm/vmx/nested.h b/arch/x86/kvm/vmx/nested.h
+index 213a448104aff0931eb55ca5e6235c1bc26d986b..7677dff127f113889fa0e2057af66cbebc6786af 100644
+--- a/arch/x86/kvm/vmx/nested.h
++++ b/arch/x86/kvm/vmx/nested.h
+@@ -57,7 +57,7 @@ bool nested_vmx_check_io_bitmaps(struct kvm_vcpu *vcpu, unsigned int port,
+ 
+ static inline struct vmcs12 *get_vmcs12(struct kvm_vcpu *vcpu)
+ {
+-	lockdep_assert_once(lockdep_is_held(&vcpu->mutex) ||
++	lockdep_assert_once(lockdep_is_held(kvm_vcpu_mutex(vcpu)) ||
+ 			    !refcount_read(&vcpu->kvm->users_count));
+ 
+ 	return to_vmx(vcpu)->nested.cached_vmcs12;
+@@ -65,7 +65,7 @@ static inline struct vmcs12 *get_vmcs12(struct kvm_vcpu *vcpu)
+ 
+ static inline struct vmcs12 *get_shadow_vmcs12(struct kvm_vcpu *vcpu)
+ {
+-	lockdep_assert_once(lockdep_is_held(&vcpu->mutex) ||
++	lockdep_assert_once(lockdep_is_held(kvm_vcpu_mutex(vcpu)) ||
+ 			    !refcount_read(&vcpu->kvm->users_count));
+ 
+ 	return to_vmx(vcpu)->nested.cached_shadow_vmcs12;
+diff --git a/arch/x86/kvm/vmx/posted_intr.c b/arch/x86/kvm/vmx/posted_intr.c
+index 4a6d9a17da238ccca9d408d5c1750f987a4d92f6..cba1e6346fc58c47b06d02df68141084684ba0fd 100644
+--- a/arch/x86/kvm/vmx/posted_intr.c
++++ b/arch/x86/kvm/vmx/posted_intr.c
+@@ -239,7 +239,7 @@ void vmx_vcpu_pi_put(struct kvm_vcpu *vcpu)
+ 	 * the cost of propagating PIR.IRR to PID.ON is negligible compared to
+ 	 * the cost of a spurious IRQ, and vCPU put/load is a slow path.
+ 	 */
+-	if (!vcpu->preempted && kvm_vcpu_is_blocking(vcpu) &&
++	if (!kvm_vcpu_preempted(vcpu) && kvm_vcpu_is_blocking(vcpu) &&
+ 	    ((is_td_vcpu(vcpu) && tdx_interrupt_allowed(vcpu)) ||
+ 	     (!is_td_vcpu(vcpu) && !vmx_interrupt_blocked(vcpu))))
+ 		pi_enable_wakeup_handler(vcpu);
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index b9103de01428eb95a4fa786a8bcd5b9aa9d4322e..bc5b08ebaefbd35f6062ce0b11abd0c7ee104bb0 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -70,6 +70,7 @@
+ #include "vmcs12.h"
+ #include "vmx.h"
+ #include "x86.h"
++#include "kvm_emulate.h"
+ #include "x86_ops.h"
+ #include "smm.h"
+ #include "vmx_onhyperv.h"
+@@ -1552,7 +1553,7 @@ void vmx_vcpu_load_vmcs(struct kvm_vcpu *vcpu, int cpu)
+  */
+ void vmx_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
+ {
+-	if (vcpu->scheduled_out && !kvm_pause_in_guest(vcpu->kvm))
++	if (kvm_vcpu_scheduled_out(vcpu) && !kvm_pause_in_guest(vcpu->kvm))
+ 		shrink_ple_window(vcpu);
+ 
+ 	vmx_vcpu_load_vmcs(vcpu, cpu);
+@@ -3534,6 +3535,42 @@ bool vmx_is_valid_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ 	return true;
+ }
+ 
++/*
++ * SECONDARY_EXEC_DESC has two consumers: UMIP emulation (descriptor-table
++ * reads must #GP when CR4.UMIP is set and the CPU cannot do it) and the
++ * Hyper-V VTL register intercepts (descriptor-table writes divert into
++ * KVM_EXIT_HYPERV_REG_INTERCEPT, see hv_divert_dt_write()).  Every arm or
++ * disarm of the control for one consumer must preserve the other's claim.
++ */
++static bool vmx_need_desc_exiting(struct kvm_vcpu *vcpu)
++{
++	return (vmx_umip_emulated() &&
++		kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP)) ||
++	       kvm_hv_dt_intercepts_armed(vcpu);
++}
++
++int vmx_update_hv_reg_intercepts(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++
++	if (!(vmcs_config.cpu_based_2nd_exec_ctrl & SECONDARY_EXEC_DESC))
++		return 0;
++
++	/*
++	 * Only vmcs01 carries the register intercepts: prepare_vmcs02()
++	 * strips SECONDARY_EXEC_DESC unless vmcs12 or L2's UMIP emulation
++	 * wants it, so an L2 descriptor load is never diverted.  While
++	 * vmcs02 is loaded, leave it alone; nested_vmx_vmexit() refreshes
++	 * vmcs01 after switching back.
++	 */
++	if (vmx->loaded_vmcs != &vmx->vmcs01)
++		return 0;
++
++	secondary_exec_controls_changebit(vmx, SECONDARY_EXEC_DESC,
++					  vmx_need_desc_exiting(vcpu));
++	return 0;
++}
++
+ void vmx_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ {
+ 	unsigned long old_cr4 = kvm_read_cr4(vcpu);
+@@ -3557,8 +3594,16 @@ void vmx_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ 		if (cr4 & X86_CR4_UMIP) {
+ 			secondary_exec_controls_setbit(vmx, SECONDARY_EXEC_DESC);
+ 			hw_cr4 &= ~X86_CR4_UMIP;
+-		} else if (!is_guest_mode(vcpu) ||
+-			!nested_cpu_has2(get_vmcs12(vcpu), SECONDARY_EXEC_DESC)) {
++		} else if (is_guest_mode(vcpu)) {
++			if (!nested_cpu_has2(get_vmcs12(vcpu), SECONDARY_EXEC_DESC))
++				secondary_exec_controls_clearbit(vmx,
++								 SECONDARY_EXEC_DESC);
++		} else if (!kvm_hv_dt_intercepts_armed(vcpu)) {
++			/*
++			 * Clearing CR4.UMIP must not disarm the control
++			 * while a higher VTL holds register intercepts on
++			 * the descriptor tables.
++			 */
+ 			secondary_exec_controls_clearbit(vmx, SECONDARY_EXEC_DESC);
+ 		}
+ 	}
+@@ -3595,7 +3640,7 @@ void vmx_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ 	vmcs_writel(GUEST_CR4, hw_cr4);
+ 
+ 	if ((cr4 ^ old_cr4) & (X86_CR4_OSXSAVE | X86_CR4_PKE))
+-		vcpu->arch.cpuid_dynamic_bits_dirty = true;
++		cpuid_set_dirty(vcpu);
+ }
+ 
+ void vmx_get_segment(struct kvm_vcpu *vcpu, struct kvm_segment *var, int seg)
+@@ -5220,6 +5265,11 @@ int vmx_interrupt_allowed(struct kvm_vcpu *vcpu, bool for_injection)
+ 	return !vmx_interrupt_blocked(vcpu);
+ }
+ 
++int vmx_mce_allowed(struct kvm_vcpu *vcpu)
++{
++	return 1;
++}
++
+ int vmx_set_tss_addr(struct kvm *kvm, unsigned int addr)
+ {
+ 	void __user *ret;
+@@ -5635,7 +5685,14 @@ static int handle_desc(struct kvm_vcpu *vcpu)
+ 	 */
+ 	BUILD_BUG_ON(KVM_POSSIBLE_CR4_GUEST_BITS & X86_CR4_UMIP);
+ 
+-	WARN_ON_ONCE(!kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP));
++	/*
++	 * Descriptor-table exits are also armed when a higher VTL registers
++	 * DT intercepts (reg_intercept_control); only an exit with neither
++	 * UMIP emulation nor an armed intercept indicates a stale
++	 * SECONDARY_EXEC_DESC control.
++	 */
++	WARN_ON_ONCE(!kvm_is_cr4_bit_set(vcpu, X86_CR4_UMIP) &&
++		     !kvm_hv_dt_intercepts_armed(vcpu));
+ 	return kvm_emulate_instruction(vcpu, 0);
+ }
+ 
+@@ -5937,6 +5994,7 @@ static int handle_ept_violation(struct kvm_vcpu *vcpu)
+ {
+ 	unsigned long exit_qualification = vmx_get_exit_qual(vcpu);
+ 	gpa_t gpa;
++	int ret;
+ 
+ 	/*
+ 	 * EPT violation happened while executing iret from NMI,
+@@ -5963,7 +6021,57 @@ static int handle_ept_violation(struct kvm_vcpu *vcpu)
+ 	if (unlikely(allow_smaller_maxphyaddr && !kvm_vcpu_is_legal_gpa(vcpu, gpa)))
+ 		return kvm_emulate_instruction(vcpu, 0);
+ 
+-	return __vmx_handle_ept_violation(vcpu, gpa, exit_qualification);
++	ret = __vmx_handle_ept_violation(vcpu, gpa, exit_qualification);
++
++	/*
++	 * A plane-protection fault reflected to userspace becomes a TLFS
++	 * GPA intercept message, which carries the guest-linear address
++	 * and the faulting instruction's bytes.  Harvest them while the
++	 * exit state is still at hand.
++	 */
++	if (ret == -EFAULT &&
++	    vcpu->run->exit_reason == KVM_EXIT_MEMORY_FAULT &&
++	    (vcpu->run->memory_fault.flags & KVM_MEMORY_EXIT_FLAG_PLANE_PROT)) {
++		unsigned int len;
++
++		if (exit_qualification & EPT_VIOLATION_GVA_IS_VALID) {
++			vcpu->run->memory_fault.gva =
++				vmcs_readl(GUEST_LINEAR_ADDRESS);
++			vcpu->run->memory_fault.flags |=
++				KVM_MEMORY_EXIT_FLAG_GVA_VALID;
++		}
++		/*
++		 * Architecturally undefined for EPT violations, but the
++		 * hardware provides the faulting (for a fetch: the
++		 * fetching) instruction's length here, and the TLFS
++		 * message carries exactly that.
++		 */
++		len = vmcs_read32(VM_EXIT_INSTRUCTION_LEN);
++		len = min_t(unsigned int, len,
++			    sizeof(vcpu->run->memory_fault.insn_bytes));
++		if (!(exit_qualification & EPT_VIOLATION_ACC_INSTR)) {
++			struct x86_exception e;
++
++			/*
++			 * kvm_read_guest_virt() takes a linear address: RIP
++			 * is CS-relative, and the two coincide only when
++			 * CS.base is zero (64-bit mode, or a flat 32-bit
++			 * code segment).
++			 */
++			if (kvm_read_guest_virt(vcpu, kvm_get_linear_rip(vcpu),
++						vcpu->run->memory_fault.insn_bytes,
++						len, &e)) {
++				memset(vcpu->run->memory_fault.insn_bytes, 0,
++				       sizeof(vcpu->run->memory_fault.insn_bytes));
++				len = 0;
++			}
++		}
++		vcpu->run->memory_fault.insn_len = len;
++		if (len)
++			vcpu->run->memory_fault.flags |=
++				KVM_MEMORY_EXIT_FLAG_INSN_VALID;
++	}
++	return ret;
+ }
+ 
+ static int handle_ept_misconfig(struct kvm_vcpu *vcpu)
+@@ -7989,7 +8097,7 @@ void vmx_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
+ 	 * set if and only if XSAVE is supported.
+ 	 */
+ 	if (!guest_cpu_cap_has(vcpu, X86_FEATURE_XSAVE))
+-		guest_cpu_cap_clear(vcpu, X86_FEATURE_XSAVES);
++		guest_cpu_cap_clear(vcpu->common, X86_FEATURE_XSAVES);
+ 
+ 	vmx_setup_uret_msrs(vmx);
+ 
+@@ -8039,6 +8147,13 @@ void vmx_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
+ 
+ 	/* Refresh #PF interception to account for MAXPHYADDR changes. */
+ 	vmx_update_exception_bitmap(vcpu);
++
++	/*
++	 * Setting the secondary exec controls above recomputed them from
++	 * scratch; re-arm descriptor-table exiting for the VTL register
++	 * intercepts and UMIP emulation.
++	 */
++	vmx_update_hv_reg_intercepts(vcpu);
+ }
+ 
+ static __init u64 vmx_get_perf_capabilities(void)
+diff --git a/arch/x86/kvm/vmx/x86_ops.h b/arch/x86/kvm/vmx/x86_ops.h
+index d09abeac2b56af65cf2f10e3d02e081be0ec4d2e..10db312faa8e50d8f8e372938a4f5ebd365acde3 100644
+--- a/arch/x86/kvm/vmx/x86_ops.h
++++ b/arch/x86/kvm/vmx/x86_ops.h
+@@ -53,6 +53,7 @@ void vmx_deliver_interrupt(struct kvm_lapic *apic, int delivery_mode,
+ void vmx_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu);
+ bool vmx_has_emulated_msr(struct kvm *kvm, u32 index);
+ void vmx_recalc_intercepts(struct kvm_vcpu *vcpu);
++int vmx_update_hv_reg_intercepts(struct kvm_vcpu *vcpu);
+ void vmx_prepare_switch_to_guest(struct kvm_vcpu *vcpu);
+ void vmx_update_exception_bitmap(struct kvm_vcpu *vcpu);
+ int vmx_get_feature_msr(u32 msr, u64 *data);
+@@ -92,6 +93,7 @@ void vmx_inject_exception(struct kvm_vcpu *vcpu);
+ void vmx_cancel_injection(struct kvm_vcpu *vcpu);
+ int vmx_interrupt_allowed(struct kvm_vcpu *vcpu, bool for_injection);
+ int vmx_nmi_allowed(struct kvm_vcpu *vcpu, bool for_injection);
++int vmx_mce_allowed(struct kvm_vcpu *vcpu);
+ bool vmx_get_nmi_mask(struct kvm_vcpu *vcpu);
+ void vmx_set_nmi_mask(struct kvm_vcpu *vcpu, bool masked);
+ void vmx_enable_nmi_window(struct kvm_vcpu *vcpu);

@@ -1,0 +1,1141 @@
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index e0f530e83466c3b7105d0ae7fbe41cca60019c6d..ad211e498df742639e84f36eef560d3ad231d050 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -732,6 +732,7 @@ struct kvm_hv_root;
+ struct kvm_hv_child;
+ struct kvm_hv_child_vp;
+ struct kvm_hv_dispatch;
++struct kvm_hv_wake_notify;	/* 0076k */
+ 
+ struct kvm_vcpu_hv {
+ 	struct kvm_vcpu *vcpu;
+@@ -827,6 +828,13 @@ struct kvm_vcpu_hv {
+ 	int waiting_on;
+ 
+ 	int tlb_flush_inhibit;
++	/*
++	 * 0070k: HvRegisterVsmVina of this plane (VTL), set by the VMM
++	 * through the host-only KVM_HV_MSR_VINA, and the assertion state
++	 * (KVM_HV_VINA_ASSERTED / KVM_HV_VINA_WRITE).
++	 */
++	u64 vina;
++	unsigned long vina_state;
+ };
+ 
+ struct kvm_hypervisor_cpuid {
+@@ -917,6 +925,15 @@ struct kvm_vcpu_arch_common {
+ 
+ 	/* Cache configuration state */
+ 	struct kvm_mtrr mtrr_state;
++
++#ifdef CONFIG_KVM_HYPERV
++	/*
++	 * 0076k: KVM_HV_VCPU_WAKE_NOTIFY state of this VP (all planes).
++	 * Allocated by the first SET_FD (published with release, never moves),
++	 * freed by kvm_arch_vcpu_common_destroy().
++	 */
++	struct kvm_hv_wake_notify *hv_wake_notify;
++#endif
+ };
+ 
+ int kvm_arch_vcpu_common_init(struct kvm_vcpu_common *common);
+@@ -1419,6 +1436,8 @@ struct kvm_hv {
+ 	 */
+ 	struct kvm_hv_root *hv_root;
+ 	struct kvm_hv_child *hv_child;
++	/* 0070k: some plane enabled VINA (gates the per-entry check). */
++	bool hv_vina_used;
+ };
+ #endif
+ 
+diff --git a/arch/x86/kvm/hv_child.c b/arch/x86/kvm/hv_child.c
+index f4fe9c1d3541853b855f0972773bacc5840edce7..8cb16f0a5193fb7eb99529a4e6ee92be1f020153 100644
+--- a/arch/x86/kvm/hv_child.c
++++ b/arch/x86/kvm/hv_child.c
+@@ -954,6 +954,219 @@ static void hv_child_notify(struct kvm_vcpu *vcpu)
+ 		irq_work_queue(&c->notify_work);
+ }
+ 
++/*
++ * 0076k: KVM_HV_VCPU_WAKE_NOTIFY.  A vCPU that waits outside KVM_RUN
++ * without being linked to the in-kernel fast path (a child VP that the
++ * VMM's own DispatchVp returned BLOCKED) has nobody in KVM to wake: the
++ * VMM registers an eventfd and arms it before it stops running the vCPU;
++ * the wake hook (kvm_vcpu_wake_up/kvm_vcpu_kick) signals it once.
++ */
++struct kvm_hv_wake_notify {
++	struct eventfd_ctx __rcu *ctx;	/* writers: vCPU mutex */
++	atomic_t armed;
++	unsigned long sw_timer;		/* planes whose LAPIC timer ARM moved (vCPU mutex) */
++	struct irq_work work;		/* 0014h: signal deferred out of an eventfd wakeup */
++};
++
++static void hv_wake_notify_signal(struct kvm_hv_wake_notify *n)
++{
++	struct eventfd_ctx *ctx;
++
++	rcu_read_lock();
++	ctx = rcu_dereference(n->ctx);
++	if (ctx)
++		eventfd_signal(ctx);
++	rcu_read_unlock();
++}
++
++static void hv_wake_notify_work(struct irq_work *w)
++{
++	hv_wake_notify_signal(container_of(w, struct kvm_hv_wake_notify, work));
++}
++
++/* From the wake hook, any context (as hv_child_notify()). */
++static void hv_wake_notify_fire(struct kvm_vcpu *vcpu)
++{
++	/* Pairs with smp_store_release() in kvm_hv_vcpu_wake_notify(). */
++	struct kvm_hv_wake_notify *n =
++		smp_load_acquire(&vcpu->common->arch.hv_wake_notify);
++
++	if (!n || !atomic_read(&n->armed) || !atomic_xchg(&n->armed, 0))
++		return;
++	if (likely(eventfd_signal_allowed()))
++		hv_wake_notify_signal(n);
++	else
++		irq_work_queue(&n->work);
++}
++
++/*
++ * ARM: as vcpu_block() and 0014c, a LAPIC timer on the VMX preemption
++ * timer cannot fire outside guest mode; move it to the hrtimer, whose
++ * expiry kicks the vCPU (and so the hook).  @vcpu is loaded; another
++ * plane is loaded for its move (an expiry found by the move is injected
++ * at once with APICv, which needs the plane loaded).
++ */
++static void hv_wake_notify_sw_timer(struct kvm_vcpu *vcpu,
++				    struct kvm_hv_wake_notify *n)
++{
++	struct kvm_vcpu *v;
++	int i;
++
++	vcpu_for_each_plane(vcpu->common, i, v) {
++		if (!lapic_in_kernel(v) || !kvm_lapic_hv_timer_in_use(v))
++			continue;
++		if (v != vcpu) {
++			vcpu_put(vcpu);
++			vcpu_load(v);
++		}
++		kvm_lapic_switch_to_sw_timer(v);
++		if (v != vcpu) {
++			vcpu_put(v);
++			vcpu_load(vcpu);
++		}
++		__set_bit(i, &n->sw_timer);
++	}
++}
++
++/*
++ * ARM's re-check: a wake event that came before 'armed' was visible.  The
++ * loaded @vcpu gets the full kvm_arch_vcpu_runnable() (as
++ * kvm_vcpu_check_block(); it reads RFLAGS/interruptibility, so only for
++ * the loaded plane), other planes the read-only checks of
++ * hv_child_vp_wake_pending().  An expired LAPIC timer (also one the move
++ * above just expired without a kick) is not in kvm_arch_vcpu_runnable().
++ */
++static bool hv_wake_notify_pending(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu *v;
++	bool r;
++	int i, idx;
++
++	idx = srcu_read_lock(&vcpu->kvm->srcu);
++	r = kvm_arch_vcpu_runnable(vcpu) || kvm_cpu_has_pending_timer(vcpu);
++	srcu_read_unlock(&vcpu->kvm->srcu, idx);
++	if (r)
++		return true;
++	vcpu_for_each_plane(vcpu->common, i, v)
++		if (v != vcpu &&
++		    (kvm_arch_dy_runnable(v) || kvm_cpu_has_pending_timer(v) ||
++		     kvm_hv_has_stimer_pending(v)))
++			return true;
++	return false;
++}
++
++/* KVM_HV_VCPU_WAKE_NOTIFY; kvm_arch_vcpu_ioctl(): @vcpu loaded, mutex held. */
++int kvm_hv_vcpu_wake_notify(struct kvm_vcpu *vcpu,
++			    struct kvm_hv_vcpu_wake_notify *a)
++{
++	struct kvm_vcpu_common *common = vcpu->common;
++	struct kvm_hv_wake_notify *n = common->arch.hv_wake_notify;
++	struct eventfd_ctx *ctx = NULL, *old;
++
++	if ((a->flags & ~KVM_HV_WAKE_NOTIFY_VALID) ||
++	    (a->flags & (KVM_HV_WAKE_NOTIFY_ARM | KVM_HV_WAKE_NOTIFY_DISARM)) ==
++	    (KVM_HV_WAKE_NOTIFY_ARM | KVM_HV_WAKE_NOTIFY_DISARM))
++		return -EINVAL;
++
++	if (a->flags & KVM_HV_WAKE_NOTIFY_SET_FD) {
++		if (a->fd >= 0) {
++			ctx = eventfd_ctx_fdget(a->fd);
++			if (IS_ERR(ctx))
++				return PTR_ERR(ctx);
++		} else if (a->fd != -1) {
++			return -EINVAL;
++		}
++		if (!n && ctx) {
++			n = kzalloc_obj(*n, GFP_KERNEL_ACCOUNT);
++			if (!n) {
++				eventfd_ctx_put(ctx);
++				return -ENOMEM;
++			}
++			init_irq_work(&n->work, hv_wake_notify_work);
++			/* Pairs with smp_load_acquire() in hv_wake_notify_fire(). */
++			smp_store_release(&common->arch.hv_wake_notify, n);
++		}
++		if (n) {
++			atomic_set(&n->armed, 0);
++			old = rcu_replace_pointer(n->ctx, ctx,
++					lockdep_is_held(kvm_vcpu_mutex(vcpu)));
++			if (ctx)
++				WRITE_ONCE(common->hv_wake_hook, true);
++			if (old) {
++				/* readers: hv_wake_notify_signal() under RCU */
++				synchronize_rcu();
++				eventfd_ctx_put(old);
++			}
++		}
++	}
++
++	if (!(a->flags & (KVM_HV_WAKE_NOTIFY_ARM | KVM_HV_WAKE_NOTIFY_DISARM)))
++		return 0;
++	if (!n || !rcu_access_pointer(n->ctx))
++		return -EINVAL;
++	if (a->flags & KVM_HV_WAKE_NOTIFY_DISARM) {
++		atomic_set(&n->armed, 0);
++		return 0;
++	}
++
++	hv_wake_notify_sw_timer(vcpu, n);
++	atomic_set(&n->armed, 1);
++	/*
++	 * Dekker with the waker (IRR/PIR/request/timer update, then the
++	 * hook's read of 'armed'): atomic_set() is a plain store, a full
++	 * barrier keeps the re-check loads behind it (see
++	 * kvm_hv_child_unhalt()).
++	 */
++	smp_mb();
++	/*
++	 * Already wakeable: take the arm back and tell the VMM not to block.
++	 * If the hook took it first, the eventfd is signalled: report armed,
++	 * so the VMM does not see a stale count later.
++	 */
++	if (hv_wake_notify_pending(vcpu) && atomic_xchg(&n->armed, 0))
++		return 1;
++	return 0;
++}
++
++/*
++ * Start of KVM_RUN (mutex held, nothing loaded): disarm, and give a LAPIC
++ * timer that ARM moved to the hrtimer back to the preemption timer.
++ */
++void kvm_hv_wake_notify_run(struct kvm_vcpu *vcpu)
++{
++	struct kvm_hv_wake_notify *n = vcpu->common->arch.hv_wake_notify;
++	struct kvm_vcpu *v;
++	int i;
++
++	atomic_set(&n->armed, 0);
++	if (likely(!n->sw_timer))
++		return;
++	vcpu_for_each_plane(vcpu->common, i, v) {
++		if (!__test_and_clear_bit(i, &n->sw_timer) || !lapic_in_kernel(v))
++			continue;
++		vcpu_load(v);
++		kvm_lapic_switch_to_hv_timer(v);
++		vcpu_put(v);
++	}
++	n->sw_timer = 0;
++}
++
++/* kvm_arch_vcpu_common_destroy(): no vCPU of this VP is left. */
++void kvm_hv_wake_notify_free(struct kvm_vcpu_common *common)
++{
++	struct kvm_hv_wake_notify *n = common->arch.hv_wake_notify;
++	struct eventfd_ctx *ctx;
++
++	if (!n)
++		return;
++	common->arch.hv_wake_notify = NULL;
++	irq_work_sync(&n->work);
++	ctx = rcu_dereference_protected(n->ctx, true);
++	if (ctx)
++		eventfd_ctx_put(ctx);
++	kfree(n);
++}
++
+ static void hv_child_yield(struct kvm_vcpu *cv, int why)
+ {
+ 	struct kvm_vcpu *v;
+@@ -996,6 +1209,21 @@ void kvm_arch_vcpu_wake_hook(struct kvm_vcpu *vcpu)
+ 		atomic_set(&vp->signal_pending, 1);
+ 		hv_child_notify(vcpu);
+ 	}
++	hv_wake_notify_fire(vcpu);	/* 0076k */
++}
++
++/*
++ * An event for the (put) root VP that its next entry delivers.  Any
++ * context; reads only.  kvm_arch_dy_runnable() sees posted interrupts
++ * (PID.ON), NMI/SMI/EVENT requests; an expired LAPIC timer
++ * (lapic_timer.pending + KVM_REQ_UNBLOCK) and a Hyper-V stimer
++ * (KVM_REQ_HV_STIMER + bitmap) are not in it.  QEMU's dispatcher
++ * (hvc_has_wake on the root) ends the dispatch READY for both.
++ */
++static bool hv_root_caller_event(struct kvm_vcpu *root)
++{
++	return kvm_arch_dy_runnable(root) || kvm_cpu_has_pending_timer(root) ||
++	       kvm_hv_has_stimer_pending(root);
+ }
+ 
+ /* Slice end and caller events that do not kick (VT-d posted interrupts). */
+@@ -1009,7 +1237,7 @@ static enum hrtimer_restart hv_child_timer_fn(struct hrtimer *t)
+ 
+ 	if (ktime_compare(now, vp->slice_end) >= 0)
+ 		why = HV_YIELD_SLICE;
+-	else if (vp->caller_intr && root && kvm_arch_dy_runnable(root))
++	else if (vp->caller_intr && root && hv_root_caller_event(root))
+ 		why = HV_YIELD_CALLER;
+ 	if (why >= 0) {
+ 		hv_child_yield(vp->vcpu, why);
+@@ -1905,6 +2133,24 @@ static u16 hv_dispatch_caller_if(struct kvm_vcpu *vcpu, u32 flags, u16 st)
+ 	return st;
+ }
+ 
++/*
++ * The calling root VP (loaded, in its 0xc2 exit) already has an event its
++ * next entry delivers: an interrupt above its PPR that came after the
++ * root's CLI (in the IRR / vIRR, where kvm_arch_dy_runnable() does not
++ * look), an expired LAPIC timer (also one that the move off the preemption
++ * timer just expired), a stimer, an unmasked NMI.  QEMU's dispatcher ends
++ * such a dispatch READY at its first probe ("irr", "lapic timer",
++ * "stimer"); without this the kernel ran the child for the whole slice.
++ */
++static bool hv_dispatch_caller_pending(struct kvm_vcpu *vcpu)
++{
++	return kvm_cpu_has_pending_timer(vcpu) ||
++	       kvm_hv_has_stimer_pending(vcpu) ||
++	       kvm_test_request(KVM_REQ_NMI, vcpu) ||
++	       (vcpu->arch.nmi_pending && !kvm_x86_call(get_nmi_mask)(vcpu)) ||
++	       kvm_cpu_has_interrupt(vcpu);
++}
++
+ /*
+  * HvCallDispatchVp from the root's VTL0 (root vCPU loaded, its SRCU held).
+  * Input { u64 pid; u32 vp; u32 flags; u64 time_slice; u64 spec_ctrl },
+@@ -1993,6 +2239,30 @@ static enum kvm_hv_fast_ret hv_dispatch_hcall(struct kvm_vcpu *vcpu,
+ 						   HV_VP_DISPATCH_EVENT_INTERCEPT));
+ 		return KVM_HV_FAST_DONE;
+ 	}
++
++	/* The root's guest timer must fire while it is not in guest mode. */
++	d->root_hv_timer = lapic_in_kernel(vcpu) && kvm_lapic_hv_timer_in_use(vcpu);
++	if (d->root_hv_timer)
++		kvm_lapic_switch_to_sw_timer(vcpu);
++	/*
++	 * ENABLE_CALLER_INTERRUPTS and the caller has an event now: READY at
++	 * once, the child not run and the register page untouched; 0040k's
++	 * IF=1 lets the root take it.  Only with hv_child_caller_if: with
++	 * IF left 0 the root would re-dispatch into the same answer.
++	 */
++	if ((flags & HV_DISPATCH_VP_FLAG_ENABLE_CALLER_INTERRUPTS) &&
++	    READ_ONCE(hv_child_caller_if) && hv_dispatch_caller_pending(vcpu)) {
++		if (d->root_hv_timer) {
++			d->root_hv_timer = false;
++			kvm_lapic_switch_to_hv_timer(vcpu);
++		}
++		hv_child_vp_put(cv);
++		*result = hv_dispatch_caller_if(vcpu, flags,
++				hv_dispatch_output(vcpu, d,
++						   HV_VP_DISPATCH_STATE_READY,
++						   HV_VP_DISPATCH_EVENT_INVALID));
++		return KVM_HV_FAST_DONE;
++	}
+ 	atomic_set(&vp->blocked, 0);
+ 
+ 	/* Register page: take the dirty classes, mark it stale while running. */
+@@ -2014,10 +2284,6 @@ static enum kvm_hv_fast_ret hv_dispatch_hcall(struct kvm_vcpu *vcpu,
+ 	ts_ns = in[2] ? in[2] * 100 : cfg->slice_ns;
+ 	d->slice_ns = min(ts_ns, cfg->slice_ns);
+ 	vp->poll_ns = cfg->poll_ns;
+-	/* The root's guest timer must fire while it is not in guest mode. */
+-	d->root_hv_timer = lapic_in_kernel(vcpu) && kvm_lapic_hv_timer_in_use(vcpu);
+-	if (d->root_hv_timer)
+-		kvm_lapic_switch_to_sw_timer(vcpu);
+ 	d->child = cv;
+ 	d->child_kvm = cv->kvm;
+ 	d->armed = true;
+@@ -2059,8 +2325,20 @@ int kvm_hv_dispatch_trampoline(struct kvm_vcpu *vcpu)
+ 	kvm_sigset_activate(vcpu);
+ 	vp->caller_intr = d->flags & HV_DISPATCH_VP_FLAG_ENABLE_CALLER_INTERRUPTS;
+ 	vp->slice_end = ktime_add_ns(ktime_get(), d->slice_ns);
++	/*
++	 * Stale yields of an earlier run go BEFORE the wake hook can see this
++	 * one (they were cleared in kvm_hv_child_run(), after vcpu_load: a
++	 * root kick between 'running' below and that clear lost its CALLER
++	 * yield, and the poll timer does not see a LAPIC timer or stimer).
++	 */
++	kvm_clear_request(KVM_REQ_HV_CHILD_YIELD, cv);
++	WRITE_ONCE(vp->yield, 0);
+ 	WRITE_ONCE(vp->root, vcpu);
+ 	rcu_assign_pointer(d->running, cv);
++	/* A root event raised before 'running' was visible did not yield. */
++	smp_mb();
++	if (vp->caller_intr && hv_root_caller_event(vcpu))
++		hv_child_yield(cv, HV_YIELD_CALLER);
+ 
+ 	out = kvm_hv_child_run(cv, d);
+ 
+@@ -3490,7 +3768,8 @@ long kvm_hv_child_vcpu_unlocked_ioctl(struct kvm_vcpu *vcpu,
+ 		if (us.blocked)
+ 			hv_child_blocked_sw_timer(vcpu, vp);	/* 0014c */
+ 		atomic_set(&vp->blocked, !!us.blocked);
+-		smp_mb__after_atomic();
++		/* full barrier: a plain store before the re-check loads (see kvm_hv_child_unhalt) */
++		smp_mb();
+ 		/*
+ 		 * A wake that arrived before 'blocked' was visible.  0014d: an
+ 		 * expired LAPIC timer (also one that hv_child_blocked_sw_timer()
+diff --git a/arch/x86/kvm/hv_child.h b/arch/x86/kvm/hv_child.h
+index b85d3dddd0cf93ce8ddd979d1dcc826611acc8df..f561f203498f12582c7d1201e3fc31806705eedd 100644
+--- a/arch/x86/kvm/hv_child.h
++++ b/arch/x86/kvm/hv_child.h
+@@ -187,6 +187,11 @@ long kvm_hv_child_vm_ioctl(struct kvm *kvm, unsigned int ioctl,
+ 			   void __user *argp);
+ long kvm_hv_child_vcpu_unlocked_ioctl(struct kvm_vcpu *vcpu,
+ 				      unsigned int ioctl, void __user *argp);
++/* 0076k: KVM_HV_VCPU_WAKE_NOTIFY (any VM; vCPU loaded, mutex held) */
++int kvm_hv_vcpu_wake_notify(struct kvm_vcpu *vcpu,
++			    struct kvm_hv_vcpu_wake_notify *a);
++void kvm_hv_wake_notify_run(struct kvm_vcpu *vcpu);
++void kvm_hv_wake_notify_free(struct kvm_vcpu_common *common);
+ int kvm_hv_child_prepare_slot(struct kvm *kvm, struct kvm_memory_slot *new,
+ 			      enum kvm_mr_change change);
+ void kvm_hv_child_vm_pre_destroy(struct kvm *kvm);
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index bc9baac095e7e493fb8027fe931d4deebdab0bce..772aa039e15b182d67ec5ba169386cee5ac40644 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -1001,10 +1001,17 @@ static int stimer_send_msg(struct kvm_vcpu_hv_stimer *stimer)
+ 			(struct hv_timer_message_payload *)&msg->u.payload;
+ 
+ 	/*
+-	 * To avoid piling up periodic ticks, don't retry message
+-	 * delivery for them (within "lazy" lost ticks policy).
++	 * TLFS: a LAZY periodic timer skips an expiration whose message
++	 * finds the slot busy.  A non-lazy one (the root HAL's periodic
++	 * stimer0 is config 0x3000a: periodic, not lazy) must not lose it:
++	 * KVM sets MessagePending in the occupant and redelivers at EOM,
++	 * the guest's documented trigger (HalpHvTimerAcknowledgeInterrupt
++	 * writes EOM only when MessagePending is set).  The periodic timer
++	 * is not re-armed while the message waits (stimer_start() is
++	 * skipped while msg_pending), so ticks never pile up: one pending
++	 * expiration at most, then re-phased (0070k, agent-irq-root).
+ 	 */
+-	bool no_retry = stimer->config.periodic;
++	bool no_retry = stimer->config.periodic && stimer->config.lazy;
+ 
+ 	payload->expiration_time = stimer->exp_time;
+ 	payload->delivery_time = get_time_ref_counter(vcpu->kvm);
+@@ -1032,10 +1039,20 @@ static void stimer_expiration(struct kvm_vcpu_hv_stimer *stimer)
+ 	bool was_pending = stimer->msg_pending;
+ 
+ 	stimer->msg_pending = true;
+-	if (!direct)
++	if (!direct) {
+ 		r = stimer_send_msg(stimer);
+-	else
++	} else {
++		/*
++		 * 0070k (agent-irq-root): a direct-mode expiration is a plain
++		 * APIC interrupt; if the APIC refuses it (software-disabled)
++		 * it is lost, as on hardware.  Nothing retries direct mode
++		 * (kvm_hv_notify_acked_sint() skips it), so leaving
++		 * msg_pending set stopped a periodic direct timer for good
++		 * (stimer_start() is skipped while msg_pending).
++		 */
+ 		r = stimer_notify_direct(stimer);
++		r = 0;
++	}
+ 	trace_kvm_hv_stimer_expiration(hv_stimer_to_vcpu(stimer)->vcpu_id,
+ 				       stimer->index, direct, r);
+ 	if (!r) {
+@@ -3243,6 +3260,47 @@ static bool is_xmm_fast_hypercall(struct kvm_hv_hcall *hc)
+ 	return false;
+ }
+ 
++/*
++ * hvconform (agent-hvconform 0060k): TLFS parameter-list rules for the slow
++ * forms of the hypercalls KVM implements itself.  The input list must be
++ * 8-byte aligned, must not span a page and must be guest RAM ("not within
++ * the bounds of the GPA space"); Hyper-V answers HV_STATUS_INVALID_ALIGNMENT
++ * for all three.  KVM read misaligned lists happily and answered an
++ * unreadable one with INVALID_HYPERCALL_INPUT.  Sizes: fixed header +
++ * variable header (8-byte units, sparse VP set banks) + rep list.
++ */
++static u64 kvm_hv_slow_input_len(const struct kvm_hv_hcall *hc)
++{
++	switch (hc->code) {
++	case HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE:
++		return 24;		/* address_space, flags, processor_mask */
++	case HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST:
++		return 24 + 8ULL * hc->rep_cnt;
++	case HVCALL_SEND_IPI:
++		return 16;		/* vector, reserved, cpu_mask */
++	case HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE_EX:
++		return 32 + 8ULL * hc->var_cnt;	/* + hv_vpset banks */
++	case HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST_EX:
++		return 32 + 8ULL * hc->var_cnt + 8ULL * hc->rep_cnt;
++	case HVCALL_SEND_IPI_EX:
++		return 24 + 8ULL * hc->var_cnt;
++	default:
++		return 0;
++	}
++}
++
++static bool kvm_hv_slow_input_ok(struct kvm_vcpu *vcpu,
++				 const struct kvm_hv_hcall *hc)
++{
++	u64 len = kvm_hv_slow_input_len(hc);
++
++	if (hc->fast || !len)
++		return true;
++	if ((hc->ingpa & 7) || offset_in_page(hc->ingpa) + len > PAGE_SIZE)
++		return false;
++	return kvm_vcpu_is_visible_gfn(vcpu, gpa_to_gfn(hc->ingpa));
++}
++
+ static void kvm_hv_hypercall_read_xmm(struct kvm_hv_hcall *hc)
+ {
+ 	int reg;
+@@ -3394,6 +3452,221 @@ struct hv_vtl_control {
+ 	u64 vtl_ret_x64rcx;
+ } __packed;
+ 
++/*
++ * 0070k (agent-irq-root): write the entry reason and the lower VTL's
++ * RAX/RCX into @target's control area WITHOUT the VinaAsserted byte at
++ * +0xC: the hypervisor sets it when it asserts VINA and clears it on the
++ * VTL return (AutoReset), the VTL itself may clear it otherwise; an entry
++ * must not wipe it (the securekernel's ShvlVinaHandler reads it after the
++ * VINA interrupt that may arrive on the very entry that wrote here).
++ */
++static int hv_vtl_control_write(struct kvm_vcpu *target, u64 assist,
++				u32 reason, u64 rax, u64 rcx)
++{
++	u64 regs[2] = { rax, rcx };
++
++	if (kvm_vcpu_write_guest(target, assist + HV_VTL_CONTROL_OFFSET,
++				 &reason, sizeof(reason)))
++		return -EFAULT;
++	return kvm_vcpu_write_guest(target,
++				    assist + HV_VTL_CONTROL_OFFSET +
++				    offsetof(struct hv_vtl_control, vtl_ret_x64rax),
++				    regs, sizeof(regs));
++}
++
++static u64 hv_vtl_assist_page_gpa(struct kvm_vcpu *vcpu);
++
++/*
++ * 0070k (agent-irq-root): VINA, the Virtual Interrupt Notification Assist
++ * (HvRegisterVsmVina 0x000D0005: Vector[7:0], Enabled[8], AutoReset[9],
++ * AutoEoi[10]).  The securekernel programs 0x740 on every VP.  TLFS:
++ * when an interrupt arrives for a lower VTL while a higher VTL with VINA
++ * enabled is active on that VP, the hypervisor sets VinaAsserted in the
++ * higher VTL's control area and injects the VINA vector into it; no
++ * further assertion until the higher VTL returns.  On the VTL return
++ * VinaAsserted is cleared when AutoReset is set.  The securekernel's
++ * KiVinaInterrupt (vector 0x40, no EOI write) -> ShvlVinaHandler reads
++ * VinaAsserted and returns to VTL0 so VTL0 can take its interrupt.
++ *
++ * Without it a VTL0 interrupt (device MSI, IPI, timer, and the
++ * securekernel's own PatchGuard IPI 0x20 to VTL0) waited until VTL1
++ * returned on its own.
++ *
++ * Arrival-edge only (never re-asserted from a level check), matching the
++ * TLFS wording and avoiding a VtlCall/VINA livelock when VTL0 called with
++ * interrupts pending.  Interrupts the IOMMU posts directly into plane 0's
++ * PIR (VT-d posted interrupts) do not pass __apic_accept_irq(); they are
++ * noticed at the higher plane's next exit (documented gap).
++ */
++#define HV_VINA_VECTOR_MASK	0xffULL
++#define HV_VINA_ENABLED		BIT_ULL(8)
++#define HV_VINA_AUTO_RESET	BIT_ULL(9)
++#define HV_VINA_AUTO_EOI	BIT_ULL(10)
++#define HV_VINA_VALID_MASK	(HV_VINA_VECTOR_MASK | HV_VINA_ENABLED | \
++				 HV_VINA_AUTO_RESET | HV_VINA_AUTO_EOI)
++#define HV_VTL_VINA_ASSERTED_OFFSET \
++	(HV_VTL_CONTROL_OFFSET + offsetof(struct hv_vtl_control, vina_asserted))
++
++enum {
++	KVM_HV_VINA_ASSERTED,	/* asserted in this activation of the VTL */
++	KVM_HV_VINA_WRITE,	/* VinaAsserted byte still to be written */
++};
++
++int kvm_hv_set_vina(struct kvm_vcpu *vcpu, u64 data)
++{
++	struct kvm_vcpu_hv *hv_vcpu;
++
++	if (data & ~HV_VINA_VALID_MASK)
++		return 1;
++	if ((data & HV_VINA_ENABLED) &&
++	    (data & HV_VINA_VECTOR_MASK) < HV_SYNIC_FIRST_VALID_VECTOR)
++		return 1;
++	if (!to_hv_vcpu(vcpu) && kvm_hv_vcpu_init(vcpu))
++		return 1;
++
++	hv_vcpu = to_hv_vcpu(vcpu);
++	WRITE_ONCE(hv_vcpu->vina, data);
++	if (!(data & HV_VINA_ENABLED)) {
++		clear_bit(KVM_HV_VINA_WRITE, &hv_vcpu->vina_state);
++		clear_bit(KVM_HV_VINA_ASSERTED, &hv_vcpu->vina_state);
++	} else {
++		WRITE_ONCE(to_kvm_hv(vcpu->kvm)->hv_vina_used, true);
++	}
++	return 0;
++}
++
++u64 kvm_hv_get_vina(struct kvm_vcpu *vcpu)
++{
++	return to_hv_vcpu(vcpu) ? READ_ONCE(to_hv_vcpu(vcpu)->vina) : 0;
++}
++
++bool kvm_hv_vina_auto_eoi(struct kvm_vcpu *vcpu, int vector)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++	u64 vina;
++
++	if (!hv_vcpu || !vcpu->plane_level)
++		return false;
++	vina = READ_ONCE(hv_vcpu->vina);
++	return (vina & (HV_VINA_ENABLED | HV_VINA_AUTO_EOI)) ==
++	       (HV_VINA_ENABLED | HV_VINA_AUTO_EOI) &&
++	       (vina & HV_VINA_VECTOR_MASK) == vector;
++}
++
++/*
++ * An interrupt was accepted by @lower's APIC (any context, may be atomic).
++ * If a higher VTL with VINA enabled is the active plane of this VP,
++ * assert VINA once.
++ */
++void kvm_hv_vina_notify(struct kvm_vcpu *lower)
++{
++	struct kvm_vcpu *cur;
++	struct kvm_vcpu_hv *hv_vcpu;
++	struct kvm_lapic_irq irq = {
++		.delivery_mode = APIC_DM_FIXED,
++		.level = 1,
++	};
++	u64 vina;
++
++	if (!READ_ONCE(to_kvm_hv(lower->kvm)->hv_vina_used) || !lower->common)
++		return;
++	cur = READ_ONCE(lower->common->current_vcpu);
++	if (!cur || cur->plane_level <= lower->plane_level ||
++	    READ_ONCE(cur->plane_state) != RUNNABLE)
++		return;
++	hv_vcpu = to_hv_vcpu(cur);
++	if (!hv_vcpu || !cur->arch.apic)
++		return;
++	vina = READ_ONCE(hv_vcpu->vina);
++	if (!(vina & HV_VINA_ENABLED))
++		return;
++	if (test_and_set_bit(KVM_HV_VINA_ASSERTED, &hv_vcpu->vina_state))
++		return;
++	set_bit(KVM_HV_VINA_WRITE, &hv_vcpu->vina_state);
++
++	irq.vector = vina & HV_VINA_VECTOR_MASK;
++	kvm_apic_set_irq(cur, &irq, NULL);
++	kvm_make_request(KVM_REQ_EVENT, cur);
++	kvm_vcpu_kick(cur);
++}
++
++/*
++ * Higher plane, before its event injection (vcpu_enter_guest()): the
++ * VinaAsserted byte must be visible before the VINA vector is.
++ */
++void kvm_hv_vina_sync(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++	struct kvm_vcpu *lower;
++	u8 one = 1;
++	u64 assist;
++
++	if (!hv_vcpu)
++		return;
++
++	/*
++	 * Interrupts posted straight into plane 0's PIR (VT-d posted
++	 * interrupts with vsm_plane0_apicv) bypass __apic_accept_irq():
++	 * notice them here, at this VTL's next entry.  PIR bits are synced
++	 * away whenever plane 0 runs, so this stays an arrival-edge check.
++	 */
++	if ((READ_ONCE(hv_vcpu->vina) & HV_VINA_ENABLED) &&
++	    !test_bit(KVM_HV_VINA_ASSERTED, &hv_vcpu->vina_state) &&
++	    vcpu->common && (lower = vcpu->common->vcpus[0]) &&
++	    lower != vcpu && kvm_vcpu_apicv_active(lower) &&
++	    kvm_x86_call(dy_apicv_has_pending_interrupt)(lower))
++		kvm_hv_vina_notify(lower);
++
++	if (!test_and_clear_bit(KVM_HV_VINA_WRITE, &hv_vcpu->vina_state))
++		return;
++	assist = hv_vtl_assist_page_gpa(vcpu);
++	if (assist)
++		kvm_vcpu_write_guest(vcpu, assist + HV_VTL_VINA_ASSERTED_OFFSET,
++				     &one, sizeof(one));
++}
++
++/*
++ * Plane 0 is about to run: every higher VTL of this VP has returned.  End
++ * their VINA activation: AutoReset clears VinaAsserted (TLFS: on the VTL
++ * return), and a VINA vector the VTL never took is withdrawn (it notified
++ * about an interrupt VTL0 is now taking itself; left latched it would
++ * force a spurious VTL1 entry later).
++ */
++void kvm_hv_vina_lower_entry(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu *twin;
++	struct kvm_vcpu_hv *hv_vcpu;
++	u8 zero = 0;
++	u64 vina, assist;
++	int p, vec;
++
++	if (!READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_vina_used) || !vcpu->common)
++		return;
++
++	for (p = vcpu->plane_level + 1; p < KVM_MAX_PLANES; p++) {
++		twin = vcpu->common->vcpus[p];
++		if (!twin)
++			continue;
++		hv_vcpu = to_hv_vcpu(twin);
++		if (!hv_vcpu ||
++		    !test_and_clear_bit(KVM_HV_VINA_ASSERTED,
++					&hv_vcpu->vina_state))
++			continue;
++		clear_bit(KVM_HV_VINA_WRITE, &hv_vcpu->vina_state);
++		vina = READ_ONCE(hv_vcpu->vina);
++		vec = vina & HV_VINA_VECTOR_MASK;
++		if (twin->arch.apic && !kvm_hv_synic_has_vector(twin, vec))
++			kvm_apic_clear_irr(twin, vec);
++		if (!(vina & HV_VINA_AUTO_RESET))
++			continue;
++		assist = hv_vtl_assist_page_gpa(twin);
++		if (assist)
++			kvm_vcpu_write_guest(twin,
++					     assist + HV_VTL_VINA_ASSERTED_OFFSET,
++					     &zero, sizeof(zero));
++	}
++}
++
+ static u64 hv_vtl_assist_page_gpa(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
+@@ -3479,7 +3752,6 @@ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 				struct kvm_vcpu *target)
+ {
+ 	u64 rax = kvm_rax_read(vcpu), rcx = kvm_rcx_read(vcpu);
+-	struct hv_vtl_control ctl;
+ 	u64 assist;
+ 	int i;
+ 
+@@ -3518,13 +3790,8 @@ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 	 * failure leave both planes untouched; the event stays pending in
+ 	 * the target and the entry is retried.
+ 	 */
+-	ctl = (struct hv_vtl_control) {
+-		.vtl_entry_reason = HV_VTL_ENTRY_REASON_INTERRUPT,
+-		.vtl_ret_x64rax = rax,
+-		.vtl_ret_x64rcx = rcx,
+-	};
+-	if (kvm_vcpu_write_guest(target, assist + HV_VTL_CONTROL_OFFSET,
+-				 &ctl, sizeof(ctl)))
++	if (hv_vtl_control_write(target, assist,
++				 HV_VTL_ENTRY_REASON_INTERRUPT, rax, rcx))
+ 		return false;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(shared_gprs); i++)
+@@ -3719,17 +3986,10 @@ static int kvm_hv_vtl_switch(struct kvm_vcpu *vcpu, bool is_return)
+ 		 * userspace then owns the switch (and rewrites the area).
+ 		 */
+ 		assist = hv_vtl_assist_page_gpa(target);
+-		if (assist) {
+-			ctl = (struct hv_vtl_control) {
+-				.vtl_entry_reason = HV_VTL_ENTRY_REASON_VTL_CALL,
+-				.vtl_ret_x64rax = rax,
+-				.vtl_ret_x64rcx = rcx,
+-			};
+-			if (kvm_vcpu_write_guest(target,
+-						 assist + HV_VTL_CONTROL_OFFSET,
+-						 &ctl, sizeof(ctl)))
+-				return -ENOENT;
+-		}
++		if (assist &&
++		    hv_vtl_control_write(target, assist,
++					 HV_VTL_ENTRY_REASON_VTL_CALL, rax, rcx))
++			return -ENOENT;
+ 	}
+ 
+ 	/*
+@@ -4478,6 +4738,12 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 		goto hypercall_complete;
+ 	}
+ 
++	/* hvconform 0050k: misaligned / page-spanning / non-RAM input list */
++	if (unlikely(!kvm_hv_slow_input_ok(vcpu, &hc))) {
++		ret = HV_STATUS_INVALID_ALIGNMENT;
++		goto hypercall_complete;
++	}
++
+ 	if (hc.fast && is_xmm_fast_hypercall(&hc)) {
+ 		if (unlikely(hv_vcpu->enforce_cpuid &&
+ 			     !(hv_vcpu->cpuid_cache.features_edx &
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+index 15459ed62fe23cf2cb433ca7eb631d72144b774f..90b153249c2359483fd8dd2f06424d78d59c9a93 100644
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -118,6 +118,19 @@ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 				struct kvm_vcpu *target);
+ bool kvm_hv_vtl_entry_blocked(struct kvm_vcpu *target);
+ 
++/*
++ * 0070k VINA.  KVM_HV_MSR_VINA is a host-only (KVM_GET/SET_MSRS on the
++ * plane's vCPU fd) mirror of HvRegisterVsmVina 0x000D0005 of that plane;
++ * a guest access #GPs.  Same index in the VMM (QEMU 0070).
++ */
++#define KVM_HV_MSR_VINA		0x4b564df0
++int kvm_hv_set_vina(struct kvm_vcpu *vcpu, u64 data);
++u64 kvm_hv_get_vina(struct kvm_vcpu *vcpu);
++bool kvm_hv_vina_auto_eoi(struct kvm_vcpu *vcpu, int vector);
++void kvm_hv_vina_notify(struct kvm_vcpu *lower);
++void kvm_hv_vina_sync(struct kvm_vcpu *vcpu);
++void kvm_hv_vina_lower_entry(struct kvm_vcpu *vcpu);
++
+ void kvm_hv_irq_routing_update(struct kvm *kvm);
+ int kvm_hv_synic_set_irq(struct kvm_kernel_irq_routing_entry *e, struct kvm *kvm,
+ 			 int irq_source_id, int level, bool line_status);
+@@ -351,6 +364,11 @@ static inline bool kvm_hv_synic_auto_eoi_set(struct kvm_vcpu *vcpu, int vector)
+ 	return false;
+ }
+ static inline void kvm_hv_synic_send_eoi(struct kvm_vcpu *vcpu, int vector) {}
++static inline bool kvm_hv_vina_auto_eoi(struct kvm_vcpu *vcpu, int vector)
++{
++	return false;
++}
++static inline void kvm_hv_vina_notify(struct kvm_vcpu *lower) {}
+ static inline bool kvm_hv_invtsc_suppressed(struct kvm_vcpu *vcpu)
+ {
+ 	return false;
+diff --git a/arch/x86/kvm/irq.c b/arch/x86/kvm/irq.c
+index c95a69f79b29edc03b8e256eeb5e62001bd293da..3703a680852f193b2c75cf56093a957c2a31aad6 100644
+--- a/arch/x86/kvm/irq.c
++++ b/arch/x86/kvm/irq.c
+@@ -187,7 +187,21 @@ bool kvm_arch_irqfd_allowed(struct kvm *kvm, struct kvm_irqfd *args)
+ {
+ 	bool resample = args->flags & KVM_IRQFD_FLAG_RESAMPLE;
+ 
+-	return resample ? irqchip_full(kvm) : irqchip_in_kernel(kvm);
++	/*
++	 * 0070k (agent-irq-root): with a split irqchip the only in-kernel
++	 * GSI ack source is the SynIC (EOM, and EOI of a SINT vector:
++	 * kvm_hv_notify_acked_sint()).  A resample irqfd on a
++	 * KVM_IRQ_ROUTING_HV_SINT route is how a VMM that posts its own
++	 * messages into a root SINT slot learns about the guest's EOM (the
++	 * TLFS redelivery trigger after it set MessagePending).  QEMU never
++	 * asks for kernel resampling of IOAPIC lines under a split irqchip
++	 * (it emulates it on the userspace IOAPIC EOI), and an MSI route is
++	 * never acked, so allowing it here changes nothing else.
++	 */
++	if (resample)
++		return irqchip_full(kvm) ||
++		       (IS_ENABLED(CONFIG_KVM_HYPERV) && irqchip_split(kvm));
++	return irqchip_in_kernel(kvm);
+ }
+ 
+ bool kvm_arch_irqchip_in_kernel(struct kvm *kvm)
+diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
+index bc1208ebf2ba97759fcf4589d2012e87b5af298a..2b4c4c6f2c8bdea39de80b06aa34040caebd21ec 100644
+--- a/arch/x86/kvm/lapic.c
++++ b/arch/x86/kvm/lapic.c
+@@ -1453,6 +1453,13 @@ static int __apic_accept_irq(struct kvm_lapic *apic, int delivery_mode,
+ 		 * but a sibling executing in guest mode needs an explicit
+ 		 * kick to re-evaluate pending higher-plane events.
+ 		 */
++		/*
++		 * 0070k: an interrupt for a VTL while a higher VTL with VINA
++		 * enabled is active on this VP asserts VINA there.
++		 */
++		if (vcpu->arch.hyperv_enabled)
++			kvm_hv_vina_notify(vcpu);
++
+ 		if (vcpu->plane_level) {
+ 			struct kvm_vcpu *twin;
+ 			int p;
+@@ -1677,8 +1684,14 @@ void kvm_apic_set_eoi_accelerated(struct kvm_vcpu *vcpu, int vector)
+ 	 * SynIC work on it (see kvm_hv_synic_eoi_exit_vectors()); do that
+ 	 * work, as apic_set_eoi() does for a software EOI.
+ 	 */
+-	if (vcpu->kvm->arch.hv_synic_lazy_eoi &&
+-	    kvm_hv_synic_has_vector(vcpu, vector))
++	/*
++	 * 0070k (agent-irq-root): without hv_synic_lazy_eoi every SynIC
++	 * vector is in the EOI-exit bitmap (vcpu_load_eoi_exitmap()), so the
++	 * exit happens anyway; skipping the SynIC work here lost the GSI ack
++	 * (resample irqfd / EOM-style notification) and the stimer retry for
++	 * an EOI virtualized by APICv, unlike apic_set_eoi().
++	 */
++	if (kvm_hv_synic_has_vector(vcpu, vector))
+ 		kvm_hv_synic_send_eoi(vcpu, vector);
+ 
+ 	kvm_ioapic_send_eoi(apic, vector);
+@@ -3261,7 +3274,8 @@ void kvm_apic_ack_interrupt(struct kvm_vcpu *vcpu, int vector)
+ 	 */
+ 
+ 	apic_clear_irr(vector, apic);
+-	if (kvm_hv_synic_auto_eoi_set(vcpu, vector)) {
++	if (kvm_hv_synic_auto_eoi_set(vcpu, vector) ||
++	    kvm_hv_vina_auto_eoi(vcpu, vector)) {	/* 0070k */
+ 		/*
+ 		 * For auto-EOI interrupts, there might be another pending
+ 		 * interrupt above PPR, so check whether to raise another
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index ed6d806b13b0b6c2f2550367d1ccecd8750066ee..9bb2abf7b9451fa64949061beb939c38fab3fea6 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -4430,6 +4430,10 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 	case HV_X64_MSR_TSC_INVARIANT_CONTROL:
+ 		return kvm_hv_set_msr_common(vcpu, msr, data,
+ 					     msr_info->host_initiated);
++	case KVM_HV_MSR_VINA:		/* 0070k: host-only */
++		if (!msr_info->host_initiated)
++			return 1;
++		return kvm_hv_set_vina(vcpu, data);
+ #endif
+ 	case MSR_IA32_BBL_CR_CTL3:
+ 		/* Drop writes to this legacy MSR -- see rdmsr
+@@ -4787,6 +4791,11 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		return kvm_hv_get_msr_common(vcpu,
+ 					     msr_info->index, &msr_info->data,
+ 					     msr_info->host_initiated);
++	case KVM_HV_MSR_VINA:		/* 0070k: host-only */
++		if (!msr_info->host_initiated)
++			return 1;
++		msr_info->data = kvm_hv_get_vina(vcpu);
++		break;
+ #endif
+ 	case MSR_IA32_BBL_CR_CTL3:
+ 		/* This legacy MSR exists but isn't fully documented in current
+@@ -5209,6 +5218,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 	case KVM_CAP_HV_GFN_AGE:
+ 		r = KVM_HV_GFN_AGE_VALID;
+ 		break;
++	case KVM_CAP_HV_VCPU_WAKE_NOTIFY:	/* 0076k */
++		r = IS_ENABLED(CONFIG_KVM_HYPERV) ? KVM_HV_WAKE_NOTIFY_VALID : 0;
++		break;
+ 	case KVM_CAP_STEAL_TIME:
+ 		r = sched_info_on();
+ 		break;
+@@ -5661,6 +5673,31 @@ static int kvm_vcpu_ioctl_nmi(struct kvm_vcpu *vcpu)
+ 	return 0;
+ }
+ 
++/*
++ * 0076k: KVM_NMI, KVM_SMI, KVM_INTERRUPT, KVM_SET_VCPU_EVENTS,
++ * KVM_SET_MP_STATE, KVM_SET_LAPIC and KVM_X86_SET_MCE only queue the event
++ * (+ KVM_REQ_*): the vCPU sees it at its next KVM_RUN.  A vCPU with the
++ * wake hook may wait outside KVM_RUN (a BLOCKED linked child VP, or one
++ * armed with KVM_HV_VCPU_WAKE_NOTIFY) until a kick reaches the hook: kick
++ * it if the ioctl left it runnable.  Every other vCPU: unchanged.
++ * @vcpu is loaded, its mutex held.
++ */
++static void kvm_hv_wake_after_ioctl(struct kvm_vcpu *vcpu)
++{
++#ifdef CONFIG_KVM_HYPERV
++	bool wake;
++	int idx;
++
++	if (likely(!READ_ONCE(vcpu->common->hv_wake_hook)))
++		return;
++	idx = srcu_read_lock(&vcpu->kvm->srcu);
++	wake = kvm_arch_vcpu_runnable(vcpu) || kvm_cpu_has_pending_timer(vcpu);
++	srcu_read_unlock(&vcpu->kvm->srcu, idx);
++	if (wake)
++		kvm_vcpu_kick(vcpu);
++#endif
++}
++
+ static int vcpu_ioctl_tpr_access_reporting(struct kvm_vcpu *vcpu,
+ 					   struct kvm_tpr_access_ctl *tac)
+ {
+@@ -7083,10 +7120,32 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
+ 		r = kvm_vcpu_ioctl_set_tlb_flush_inhibit(vcpu, &set);
+ 		break;
+ 	}
++	case KVM_HV_VCPU_WAKE_NOTIFY: {		/* 0076k */
++		struct kvm_hv_vcpu_wake_notify wn;
++
++		r = -EFAULT;
++		if (copy_from_user(&wn, argp, sizeof(wn)))
++			goto out;
++		r = kvm_hv_vcpu_wake_notify(vcpu, &wn);
++		break;
++	}
+ #endif
+ 	default:
+ 		r = -EINVAL;
+ 	}
++	/* 0076k: events queued for a vCPU that may wait outside KVM_RUN */
++	if (!r) {
++		switch (ioctl) {
++		case KVM_NMI:
++		case KVM_SMI:
++		case KVM_INTERRUPT:
++		case KVM_SET_LAPIC:
++		case KVM_SET_VCPU_EVENTS:
++		case KVM_X86_SET_MCE:
++			kvm_hv_wake_after_ioctl(vcpu);
++			break;
++		}
++	}
+ out:
+ 	kfree(u.buffer);
+ out_nofree:
+@@ -12253,6 +12312,14 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+ #endif
+ 	}
+ 
++#ifdef CONFIG_KVM_HYPERV
++	/* 0070k VINA: publish VinaAsserted / end a VTL's VINA activation. */
++	if (vcpu->plane_level)
++		kvm_hv_vina_sync(vcpu);
++	else
++		kvm_hv_vina_lower_entry(vcpu);
++#endif
++
+ 	if (kvm_check_plane0_events(vcpu) &&
+ 	    !vcpu->common->vcpus[0]->plane_user_stopped &&
+ 	    !vcpu->common->vcpus[0]->plane_kernel_stopped) {
+@@ -13332,8 +13399,18 @@ static bool kvm_hv_child_wakes(struct kvm_vcpu *vcpu)
+ 		return false;
+ 	if (kvm_vcpu_running(vcpu))
+ 		return true;
++	/*
++	 * KVM_REQ_APF_HALT's synthetic halt (async #PF the guest cannot take)
++	 * is mp_state RUNNABLE + apf.halted: vcpu_block() ends it once
++	 * kvm_arch_vcpu_runnable() (async_pf.done, or an interrupt) and clears
++	 * apf.halted.  Without this the completion's kick re-dispatched a VP
++	 * that answered BLOCKED again for good: KVM_REQ_APF_READY is only
++	 * served in vcpu_enter_guest(), which a halted VP never reaches.
++	 */
+ 	if ((vcpu->arch.mp_state == KVM_MP_STATE_HALTED ||
+-	     vcpu->arch.mp_state == KVM_MP_STATE_AP_RESET_HOLD) &&
++	     vcpu->arch.mp_state == KVM_MP_STATE_AP_RESET_HOLD ||
++	     (vcpu->arch.mp_state == KVM_MP_STATE_RUNNABLE &&
++	      vcpu->arch.apf.halted)) &&
+ 	    kvm_arch_vcpu_runnable(vcpu)) {
+ 		kvm_set_mp_state(vcpu, KVM_MP_STATE_RUNNABLE);
+ 		vcpu->arch.apf.halted = false;
+@@ -13504,8 +13581,15 @@ static int kvm_hv_child_unhalt(struct kvm_vcpu *vcpu)
+ 	    kvm_hv_child_halt_poll(vcpu))	/* 0014hp, 'blocked' still 0 */
+ 		goto wake;
+ 	atomic_set(&vp->blocked, 1);
+-	/* An event raised before 'blocked' was visible did not signal: look again. */
+-	smp_mb__after_atomic();
++	/*
++	 * An event raised before 'blocked' was visible did not signal: look
++	 * again.  Store->load ordering (Dekker with the wake hook's read of
++	 * 'blocked' after the waker's locked IRR/PIR/request update) needs a
++	 * full barrier: atomic_set() is a plain store, and on x86
++	 * smp_mb__after_atomic() is only a compiler barrier, so the re-check
++	 * loads below could pass the store still sitting in the store buffer.
++	 */
++	smp_mb();
+ 	/* 0014g: a timer that expired since then; the loop injects it. */
+ 	if (kvm_hv_child_wakes(vcpu) || kvm_cpu_has_pending_timer(vcpu)) {
+ 		atomic_set(&vp->blocked, 0);
+@@ -13573,8 +13657,7 @@ static int __kvm_hv_child_run(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d,
+ 	 * the other plane and must not lose a yield that arrived meanwhile.
+ 	 */
+ 	if (first) {
+-		kvm_clear_request(KVM_REQ_HV_CHILD_YIELD, vcpu);
+-		WRITE_ONCE(vp->yield, 0);
++		/* yield + KVM_REQ_HV_CHILD_YIELD: cleared by the trampoline before 'running' (0075k) */
+ 		kvm_hv_child_halt_poll_grow(vp);	/* 0014hp */
+ 		if (vp->sw_timer) {
+ 			vp->sw_timer = false;
+@@ -13796,6 +13879,9 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu_plane0)
+ 	int ret;
+ 
+ #ifdef CONFIG_KVM_HYPERV
++	/* 0076k: KVM_RUN ends a KVM_HV_VCPU_WAKE_NOTIFY arm. */
++	if (unlikely(common->arch.hv_wake_notify))
++		kvm_hv_wake_notify_run(vcpu_plane0);
+ 	/* A Hyper-V child exit an in-kernel DispatchVp left for the VMM. */
+ 	if (unlikely(kvm_hv_child_take_parked(vcpu_plane0, &ret)))
+ 		return ret;
+@@ -14089,6 +14175,7 @@ int kvm_arch_vcpu_ioctl_set_mpstate(struct kvm_vcpu *vcpu,
+ 
+ 	kvm_set_mp_state(vcpu, mp_state->mp_state);
+ 	kvm_make_request(KVM_REQ_EVENT, vcpu);
++	kvm_hv_wake_after_ioctl(vcpu);		/* 0076k */
+ 
+ 	ret = 0;
+ out:
+@@ -14854,6 +14941,9 @@ int kvm_arch_vcpu_common_init(struct kvm_vcpu_common *common)
+ 
+ void kvm_arch_vcpu_common_destroy(struct kvm_vcpu_common *common)
+ {
++#ifdef CONFIG_KVM_HYPERV
++	kvm_hv_wake_notify_free(common);	/* 0076k */
++#endif
+ 	free_page((unsigned long)common->arch.pio_data);
+ 	kvfree(common->arch.cpuid_entries);
+ }
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 8c431b474cfd2f73dbdf5f6b8d6c156bb1d64482..80fd87320313c19acf062b321bcfc7a1333a4cd6 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -2437,4 +2437,38 @@ struct kvm_hv_child_vsm {
+ 
+ #define KVM_HV_CHILD_VSM	_IOWR(KVMIO, 0xfa, struct kvm_hv_child_vsm)
+ 
++/*
++ * irq-child (0076k): wake notification for a vCPU that waits outside
++ * KVM_RUN (a Hyper-V child VP that a VMM's DispatchVp returned BLOCKED,
++ * not linked to the in-kernel fast path).  Any VM; locked vCPU ioctl.
++ * KVM_CHECK_EXTENSION(KVM_CAP_HV_VCPU_WAKE_NOTIFY) returns
++ * KVM_HV_WAKE_NOTIFY_VALID; non-zero also means that KVM_NMI, KVM_SMI,
++ * KVM_INTERRUPT, KVM_SET_VCPU_EVENTS, KVM_SET_MP_STATE, KVM_SET_LAPIC and
++ * KVM_X86_SET_MCE wake a vCPU with the wake hook (linked child VP, or one
++ * with a notify fd) when they leave it runnable.
++ *
++ * flags (processed in this order):
++ *   SET_FD: fd >= 0 registers that eventfd, fd == -1 removes it.
++ *   DISARM: clear ARM.
++ *   ARM:    one-shot: the next wake event (kvm_vcpu_wake_up/kick) signals
++ *           the eventfd.  Moves a LAPIC timer off the VMX preemption timer.
++ *           Returns 1 (not armed) if a wake event is already pending.
++ * The next KVM_RUN disarms.  Returns 0 otherwise.
++ */
++#define KVM_CAP_HV_VCPU_WAKE_NOTIFY	265
++
++#define KVM_HV_WAKE_NOTIFY_SET_FD	(1U << 0)
++#define KVM_HV_WAKE_NOTIFY_ARM		(1U << 1)
++#define KVM_HV_WAKE_NOTIFY_DISARM	(1U << 2)
++#define KVM_HV_WAKE_NOTIFY_VALID	(KVM_HV_WAKE_NOTIFY_SET_FD | \
++					 KVM_HV_WAKE_NOTIFY_ARM | \
++					 KVM_HV_WAKE_NOTIFY_DISARM)
++
++struct kvm_hv_vcpu_wake_notify {
++	__s32 fd;
++	__u32 flags;
++};
++
++#define KVM_HV_VCPU_WAKE_NOTIFY	_IOW(KVMIO, 0xfb, struct kvm_hv_vcpu_wake_notify)
++
+ #endif /* __LINUX_KVM_H */

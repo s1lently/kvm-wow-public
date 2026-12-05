@@ -1,0 +1,405 @@
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index fba5bf852c2366dee52672023a4484ca3c53f8e1..f489fb9d4f214dbb4239b838f0e4aa5e1a86e1f6 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1311,6 +1311,12 @@ struct kvm_hv {
+ 	u64 hv_guest_os_id[KVM_MAX_PLANES];
+ 	u64 hv_hypercall[KVM_MAX_PLANES];
+ 	bool hv_forward_hcalls;
++	/*
++	 * KVM_CAP_HYPERV_USER_EXITS flags, and the bitmap of hypercall codes
++	 * always sent to userspace (allocated once, freed with the VM).
++	 */
++	u32 hv_user_exits;
++	unsigned long *hv_user_hcalls;
+ 	/*
+ 	 * In-kernel HvCallModifyVtlProtectionMask (KVM_CAP_HYPERV_VTL_PROT).
+ 	 * vtl_prot_lock serializes the hypercall against the VMM's
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index b490da8f5f5775c981e3383b4ca600031d66a8cd..172c0d669c981e7a5b17d6cb8e226f002e815943 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -1591,6 +1591,61 @@ static bool hv_check_msr_access(struct kvm_vcpu_hv *hv_vcpu, u32 msr)
+ 	return false;
+ }
+ 
++/*
++ * The synthetic MSRs KVM implements (the set hv_check_msr_access() knows).
++ * Everything else in 0x40000000-0x400000ff is reported to userspace when it
++ * asked for KVM_HYPERV_USER_EXIT_SYNTH_MSR.
++ */
++static bool kvm_hv_msr_is_known(u32 msr)
++{
++	switch (msr) {
++	case HV_X64_MSR_GUEST_OS_ID:
++	case HV_X64_MSR_HYPERCALL:
++	case HV_X64_MSR_VP_INDEX:
++	case HV_X64_MSR_RESET:
++	case HV_X64_MSR_VP_RUNTIME:
++	case HV_X64_MSR_TIME_REF_COUNT:
++	case HV_X64_MSR_REFERENCE_TSC:
++	case HV_X64_MSR_TSC_FREQUENCY:
++	case HV_X64_MSR_APIC_FREQUENCY:
++	case HV_X64_MSR_EOI:
++	case HV_X64_MSR_ICR:
++	case HV_X64_MSR_TPR:
++	case HV_X64_MSR_VP_ASSIST_PAGE:
++	case HV_X64_MSR_SCONTROL:
++	case HV_X64_MSR_SVERSION:
++	case HV_X64_MSR_SIEFP:
++	case HV_X64_MSR_SIMP:
++	case HV_X64_MSR_EOM:
++	case HV_X64_MSR_SINT0 ... HV_X64_MSR_SINT15:
++	case HV_X64_MSR_STIMER0_CONFIG ... HV_X64_MSR_STIMER3_COUNT:
++	case HV_X64_MSR_SYNDBG_OPTIONS:
++	case HV_X64_MSR_SYNDBG_CONTROL ... HV_X64_MSR_SYNDBG_PENDING_BUFFER:
++		return true;
++	default:
++		return false;
++	}
++}
++
++#define KVM_HV_SYNTH_MSR_FIRST	0x40000000u
++#define KVM_HV_SYNTH_MSR_LAST	0x400000ffu
++
++/*
++ * A guest access to a synthetic MSR KVM does not implement goes to
++ * userspace (KVM_MSR_RET_HV_USER) instead of #GP / ignore_msrs, when
++ * userspace enabled KVM_HYPERV_USER_EXIT_SYNTH_MSR.  Host-initiated
++ * accesses (KVM_GET/SET_MSRS) keep the old behaviour.
++ */
++bool kvm_hv_synth_msr_to_user(struct kvm_vcpu *vcpu, u32 msr, bool host)
++{
++	if (host || msr < KVM_HV_SYNTH_MSR_FIRST || msr > KVM_HV_SYNTH_MSR_LAST)
++		return false;
++	if (!(READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_user_exits) &
++	      KVM_HYPERV_USER_EXIT_SYNTH_MSR))
++		return false;
++	return !kvm_hv_msr_is_known(msr);
++}
++
+ #define KVM_HV_WIN2016_GUEST_ID 0x1040a00003839
+ #define KVM_HV_WIN2016_GUEST_ID_MASK (~GENMASK_ULL(23, 16)) /* mask out the service version */
+ 
+@@ -2081,6 +2136,9 @@ int kvm_hv_set_msr_common(struct kvm_vcpu *vcpu, u32 msr, u64 data, bool host)
+ 	if (!host && !vcpu->arch.hyperv_enabled)
+ 		return 1;
+ 
++	if (kvm_hv_synth_msr_to_user(vcpu, msr, host))
++		return KVM_MSR_RET_HV_USER;
++
+ 	if (kvm_hv_vcpu_init(vcpu))
+ 		return 1;
+ 
+@@ -2102,6 +2160,9 @@ int kvm_hv_get_msr_common(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata, bool host)
+ 	if (!host && !vcpu->arch.hyperv_enabled)
+ 		return 1;
+ 
++	if (kvm_hv_synth_msr_to_user(vcpu, msr, host))
++		return KVM_MSR_RET_HV_USER;
++
+ 	if (kvm_hv_vcpu_init(vcpu))
+ 		return 1;
+ 
+@@ -3937,6 +3998,98 @@ int kvm_vm_ioctl_hv_vtl_prot(struct kvm *kvm, struct kvm_hyperv_vtl_prot *args)
+ 	return r;
+ }
+ 
++/*
++ * KVM_CAP_HYPERV_USER_EXITS.  The hypercall bitmap is allocated on first
++ * use and lives until the VM is destroyed, so the hypercall path reads it
++ * without locking; updates rewrite it word by word, which is fine for an
++ * instrumentation switch (a racing hypercall sees the old or new bit).
++ */
++static bool kvm_hv_hcall_must_stay_in_kernel(u16 code)
++{
++	switch (code) {
++	case HVCALL_VTL_CALL:
++	case HVCALL_VTL_RETURN:
++	case HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE:
++	case HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST:
++	case HVCALL_FLUSH_VIRTUAL_ADDRESS_SPACE_EX:
++	case HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST_EX:
++	case HVCALL_SEND_IPI:
++	case HVCALL_SEND_IPI_EX:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool kvm_hv_hcall_to_user(struct kvm *kvm, u16 code)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	unsigned long *bm;
++
++	if (likely(!(READ_ONCE(hv->hv_user_exits) &
++		     KVM_HYPERV_USER_EXIT_HCALL_SET)))
++		return false;
++	bm = smp_load_acquire(&hv->hv_user_hcalls);
++	return bm && test_bit(code, bm);
++}
++
++static bool kvm_hv_unknown_hcall_to_user(struct kvm *kvm)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++
++	return hv->hv_forward_hcalls ||
++	       (READ_ONCE(hv->hv_user_exits) &
++		KVM_HYPERV_USER_EXIT_UNKNOWN_HCALL);
++}
++
++int kvm_hv_set_user_exits(struct kvm *kvm, u64 flags, u64 bitmap_uaddr)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	unsigned long *tmp = NULL, *bm;
++	unsigned int code;
++	int r = 0;
++
++	if (flags & ~KVM_HYPERV_USER_EXIT_VALID_FLAGS)
++		return -EINVAL;
++
++	if (flags & KVM_HYPERV_USER_EXIT_HCALL_SET) {
++		tmp = vmemdup_user(u64_to_user_ptr(bitmap_uaddr),
++				   KVM_HYPERV_USER_HCALL_BITMAP_BYTES);
++		if (IS_ERR(tmp))
++			return PTR_ERR(tmp);
++		for_each_set_bit(code, tmp, KVM_HYPERV_USER_HCALL_BITMAP_BYTES * 8) {
++			if (kvm_hv_hcall_must_stay_in_kernel(code)) {
++				r = -EINVAL;
++				goto out;
++			}
++		}
++	}
++
++	mutex_lock(&kvm->lock);
++	if (tmp) {
++		bm = hv->hv_user_hcalls;
++		if (!bm) {
++			bm = kvzalloc(KVM_HYPERV_USER_HCALL_BITMAP_BYTES,
++				      GFP_KERNEL_ACCOUNT);
++			if (!bm) {
++				r = -ENOMEM;
++				goto out_unlock;
++			}
++			memcpy(bm, tmp, KVM_HYPERV_USER_HCALL_BITMAP_BYTES);
++			smp_store_release(&hv->hv_user_hcalls, bm);
++		} else {
++			for (code = 0; code < BITS_TO_LONGS(0x10000); code++)
++				WRITE_ONCE(bm[code], tmp[code]);
++		}
++	}
++	WRITE_ONCE(hv->hv_user_exits, (u32)flags);
++out_unlock:
++	mutex_unlock(&kvm->lock);
++out:
++	kvfree(tmp);
++	return r;
++}
++
+ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
+@@ -3979,6 +4132,14 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 	trace_kvm_hv_hypercall(hc.code, hc.fast, hc.var_cnt, hc.rep_cnt,
+ 			       hc.rep_idx, hc.ingpa, hc.outgpa);
+ 
++	/*
++	 * KVM_HYPERV_USER_EXIT_HCALL_SET: userspace sees these codes first,
++	 * including the ones the privilege check below would deny, and
++	 * applies the TLFS checks itself.
++	 */
++	if (unlikely(kvm_hv_hcall_to_user(vcpu->kvm, hc.code)))
++		return kvm_hv_hypercall_userspace_exit(vcpu, &hc);
++
+ 	if (unlikely(!hv_check_hypercall_access(hv_vcpu, hc.code))) {
+ 		ret = HV_STATUS_ACCESS_DENIED;
+ 		goto hypercall_complete;
+@@ -4116,7 +4277,7 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 				break;
+ 			}
+ 		}
+-		if (to_kvm_hv(vcpu->kvm)->hv_forward_hcalls)
++		if (kvm_hv_unknown_hcall_to_user(vcpu->kvm))
+ 			return kvm_hv_hypercall_userspace_exit(vcpu, &hc);
+ 		ret = HV_STATUS_INVALID_HYPERCALL_CODE;
+ 		break;
+@@ -4184,7 +4345,7 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 		}
+ 		fallthrough;
+ 	default:
+-		if (to_kvm_hv(vcpu->kvm)->hv_forward_hcalls)
++		if (kvm_hv_unknown_hcall_to_user(vcpu->kvm))
+ 			return kvm_hv_hypercall_userspace_exit(vcpu, &hc);
+ 		ret = HV_STATUS_INVALID_HYPERCALL_CODE;
+ 		break;
+@@ -4216,6 +4377,8 @@ void kvm_hv_destroy_vm(struct kvm *kvm)
+ 	idr_for_each_entry(&hv->conn_to_evt, eventfd, i)
+ 		eventfd_ctx_put(eventfd);
+ 	idr_destroy(&hv->conn_to_evt);
++	kvfree(hv->hv_user_hcalls);
++	hv->hv_user_hcalls = NULL;
+ 	for (i = 0; i < KVM_MAX_PLANES; i++)
+ 		xa_destroy(&hv->vtl_prot_pending[i]);
+ }
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+index 3a30015d94139faccd814bdc5b98dfa7ed740c6e..e381111efe54023fd73e210da4e0b94b552aa67a 100644
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -94,6 +94,8 @@ static inline u32 kvm_hv_get_vpindex(struct kvm_vcpu *vcpu)
+ 
+ int kvm_hv_set_msr_common(struct kvm_vcpu *vcpu, u32 msr, u64 data, bool host);
+ int kvm_hv_get_msr_common(struct kvm_vcpu *vcpu, u32 msr, u64 *pdata, bool host);
++int kvm_hv_set_user_exits(struct kvm *kvm, u64 flags, u64 bitmap_uaddr);
++bool kvm_hv_synth_msr_to_user(struct kvm_vcpu *vcpu, u32 msr, bool host);
+ 
+ static inline bool kvm_hv_hypercall_enabled(struct kvm_vcpu *vcpu)
+ {
+@@ -305,6 +307,11 @@ static inline void kvm_hv_nested_transtion_tlb_flush(struct kvm_vcpu *vcpu,
+ 
+ int kvm_hv_vcpu_flush_tlb(struct kvm_vcpu *vcpu);
+ #else /* CONFIG_KVM_HYPERV */
++static inline bool kvm_hv_synth_msr_to_user(struct kvm_vcpu *vcpu, u32 msr,
++					    bool host)
++{
++	return false;
++}
+ static inline void kvm_hv_setup_tsc_page(struct kvm *kvm,
+ 					 struct pvclock_vcpu_time_info *hv_clock) {}
+ static inline void kvm_hv_request_tsc_page_update(struct kvm *kvm) {}
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index c3f5b1c95d2854352551db694ffbc7f2c63ec1e8..87a7cba6ffc39d0fdbb2969fa0e1e5f0d552edd0 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -2203,6 +2203,8 @@ static u64 kvm_msr_reason(int r)
+ 		return KVM_MSR_EXIT_REASON_UNKNOWN;
+ 	case KVM_MSR_RET_FILTERED:
+ 		return KVM_MSR_EXIT_REASON_FILTER;
++	case KVM_MSR_RET_HV_USER:
++		return KVM_MSR_EXIT_REASON_UNKNOWN;
+ 	default:
+ 		return KVM_MSR_EXIT_REASON_INVAL;
+ 	}
+@@ -2215,13 +2217,20 @@ static int kvm_msr_user_space(struct kvm_vcpu *vcpu, u32 index,
+ {
+ 	u64 msr_reason = kvm_msr_reason(r);
+ 
+-	/* Check if the user wanted to know about this MSR fault */
+-	if (!(vcpu->kvm->arch.user_space_msr_mask & msr_reason))
++	/*
++	 * Check if the user wanted to know about this MSR fault.  Unknown
++	 * Hyper-V synthetic MSRs were requested separately, through
++	 * KVM_CAP_HYPERV_USER_EXITS.
++	 */
++	if (r != KVM_MSR_RET_HV_USER &&
++	    !(vcpu->kvm->arch.user_space_msr_mask & msr_reason))
+ 		return 0;
+ 
+ 	vcpu->run->exit_reason = exit_reason;
+ 	vcpu->run->msr.error = 0;
+ 	memset(vcpu->run->msr.pad, 0, sizeof(vcpu->run->msr.pad));
++	if (r == KVM_MSR_RET_HV_USER)
++		vcpu->run->msr.pad[KVM_MSR_EXIT_PAD_PLANE] = vcpu->plane_level;
+ 	vcpu->run->msr.reason = msr_reason;
+ 	vcpu->run->msr.index = index;
+ 	vcpu->run->msr.data = data;
+@@ -4434,6 +4443,11 @@ int kvm_set_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr))
+ 			return kvm_pmu_set_msr(vcpu, msr_info);
+ 
++		/* 0x400000a0-0x400000ff are not routed to hyperv.c above. */
++		if (kvm_hv_synth_msr_to_user(vcpu, msr,
++					     msr_info->host_initiated))
++			return KVM_MSR_RET_HV_USER;
++
+ 		return KVM_MSR_RET_UNSUPPORTED;
+ 	}
+ 	return 0;
+@@ -4787,6 +4801,11 @@ int kvm_get_msr_common(struct kvm_vcpu *vcpu, struct msr_data *msr_info)
+ 		if (kvm_pmu_is_valid_msr(vcpu, msr_info->index))
+ 			return kvm_pmu_get_msr(vcpu, msr_info);
+ 
++		/* 0x400000a0-0x400000ff are not routed to hyperv.c above. */
++		if (kvm_hv_synth_msr_to_user(vcpu, msr_info->index,
++					     msr_info->host_initiated))
++			return KVM_MSR_RET_HV_USER;
++
+ 		return KVM_MSR_RET_UNSUPPORTED;
+ 	}
+ 	return 0;
+@@ -5021,6 +5040,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 		 */
+ 		r = 2;
+ 		break;
++	case KVM_CAP_HYPERV_USER_EXITS:
++		r = KVM_HYPERV_USER_EXIT_VALID_FLAGS;
++		break;
+ #endif
+ 	case KVM_CAP_PRE_FAULT_MEMORY:
+ 		r = tdp_enabled;
+@@ -7130,6 +7152,9 @@ planes_unlock:
+ 		to_kvm_hv(kvm)->hv_forward_hcalls = !!cap->args[0];
+ 		r = 0;
+ 		break;
++	case KVM_CAP_HYPERV_USER_EXITS:
++		r = kvm_hv_set_user_exits(kvm, cap->args[0], cap->args[1]);
++		break;
+ 	case KVM_CAP_HYPERV_VTL_SWITCH:
+ 		r = -EINVAL;
+ 		if (cap->args[0] & ~KVM_HYPERV_VTL_SWITCH_VALID_FLAGS)
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+index ff57ba5680319ed0676fcb5356a9b74451ee1663..6f580fad03c4e2ba92104a068a5895c454cc8f3f 100644
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -686,6 +686,11 @@ enum kvm_msr_access {
+  */
+ #define  KVM_MSR_RET_UNSUPPORTED	2
+ #define  KVM_MSR_RET_FILTERED		3
++/*
++ * HV_USER	- Unknown Hyper-V synthetic MSR, userspace asked to see it
++ *		  (KVM_HYPERV_USER_EXIT_SYNTH_MSR).  Always exits to userspace.
++ */
++#define  KVM_MSR_RET_HV_USER		4
+ 
+ static inline bool __kvm_is_valid_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ {
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index b980331541ee0c46946c05728f37fe093c7aa275..bc5edc15b80e57e8a49aea0b90fc4f063eb3827b 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1122,6 +1122,35 @@ struct kvm_enable_cap {
+  * the KVM_HYPERV_VTL_PROT VM ioctl.
+  */
+ #define KVM_CAP_HYPERV_VTL_PROT 258
++/*
++ * Hyper-V host-identity instrumentation (VSM_HOST_MODE in the lab VMM).
++ * KVM_ENABLE_CAP(KVM_CAP_HYPERV_USER_EXITS): args[0] = KVM_HYPERV_USER_EXIT_*
++ * flags, args[1] = userspace address of a KVM_HYPERV_USER_HCALL_BITMAP_BYTES
++ * bitmap (bit n = hypercall code n) when HCALL_SET is given.
++ * KVM_CHECK_EXTENSION returns the valid flag mask.
++ *
++ * UNKNOWN_HCALL: hypercall codes KVM does not implement exit as
++ *   KVM_EXIT_HYPERV_HCALL even without KVM_CAP_HYPERV_FORWARD_HCALL,
++ *   instead of completing with HV_STATUS_INVALID_HYPERCALL_CODE.
++ * HCALL_SET: codes set in the bitmap exit as KVM_EXIT_HYPERV_HCALL before
++ *   any in-kernel handling.  Codes KVM must handle itself (VtlCall/VtlReturn,
++ *   TLB flush and IPI hypercalls) are rejected with -EINVAL.
++ * SYNTH_MSR: guest accesses to synthetic MSRs 0x40000000-0x400000ff that
++ *   KVM does not implement exit as KVM_EXIT_X86_RDMSR/WRMSR with reason
++ *   KVM_MSR_EXIT_REASON_UNKNOWN, independent of KVM_CAP_X86_USER_SPACE_MSR
++ *   and of the ignore_msrs parameter; msr.pad[KVM_MSR_EXIT_PAD_PLANE]
++ *   holds the plane (VTL) that made the access.  Userspace completes the
++ *   exit like any user-space MSR exit (msr.error != 0 injects #GP).
++ */
++#define KVM_CAP_HYPERV_USER_EXITS 259
++#define KVM_HYPERV_USER_EXIT_UNKNOWN_HCALL	(1ULL << 0)
++#define KVM_HYPERV_USER_EXIT_HCALL_SET		(1ULL << 1)
++#define KVM_HYPERV_USER_EXIT_SYNTH_MSR		(1ULL << 2)
++#define KVM_HYPERV_USER_EXIT_VALID_FLAGS	(KVM_HYPERV_USER_EXIT_UNKNOWN_HCALL | \
++						 KVM_HYPERV_USER_EXIT_HCALL_SET | \
++						 KVM_HYPERV_USER_EXIT_SYNTH_MSR)
++#define KVM_HYPERV_USER_HCALL_BITMAP_BYTES	(0x10000 / 8)
++#define KVM_MSR_EXIT_PAD_PLANE			0
+ #define KVM_HYPERV_VTL_PROT_INKERNEL		(1ULL << 0)
+ #define KVM_HYPERV_VTL_PROT_SKIP_PLANE_OVERLAYS	(1ULL << 1)
+ /* Skip the SRCU grace period after tightening in the hypercall path. */

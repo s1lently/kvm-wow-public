@@ -1,0 +1,1560 @@
+diff --git a/arch/x86/include/asm/svm.h b/arch/x86/include/asm/svm.h
+index bcfeb5e7c0edf26ec222d68fcefee76c566445ce..32a35ee10bce953dcf90776a333dce3d504c7afa 100644
+--- a/arch/x86/include/asm/svm.h
++++ b/arch/x86/include/asm/svm.h
+@@ -252,6 +252,39 @@ struct __attribute__ ((__packed__)) vmcb_control_area {
+ #define SVM_TSC_RATIO_MAX	0x000000ffffffffffULL
+ #define SVM_TSC_RATIO_DEFAULT	0x0100000000ULL
+ 
++/*
++ * Hypervisor doorbell page:
++ *
++ * Used when Restricted Injection is enabled for a VM. One page in size that
++ * is shared between the guest and hypervisor to communicate exception and
++ * interrupt events.
++ */
++struct hvdb_events {
++	/* First 64 bytes of HV doorbell page defined in GHCB specification */
++	union {
++		struct {
++			/* Non-maskable event indicators */
++			u16 vector:		8,
++			    nmi:		1,
++			    mce:		1,
++			    reserved2:		5,
++			    no_further_signal:	1;
++		};
++
++		u16 pending_events;
++	};
++
++	u8 no_eoi_required;
++
++	u8 reserved3[61];
++};
++
++struct hvdb {
++	struct hvdb_events events;
++
++	/* Remainder of the page is for software use */
++	u8 reserved[PAGE_SIZE - sizeof(struct hvdb_events)];
++};
+ 
+ /* AVIC */
+ #define AVIC_LOGICAL_ID_ENTRY_GUEST_PHYSICAL_ID_MASK	(0xFFULL)
+@@ -312,6 +345,15 @@ static_assert((X2AVIC_4K_MAX_PHYSICAL_ID & AVIC_PHYSICAL_MAX_INDEX_MASK) == X2AV
+ 
+ #define VMCB_ALLOWED_SEV_FEATURES_VALID			BIT_ULL(63)
+ 
++enum {
++	SVM_SEV_VMPL0 = 0,
++	SVM_SEV_VMPL1,
++	SVM_SEV_VMPL2,
++	SVM_SEV_VMPL3,
++
++	SVM_SEV_VMPL_MAX
++};
++
+ struct vmcb_seg {
+ 	u16 selector;
+ 	u16 attrib;
+diff --git a/arch/x86/include/uapi/asm/svm.h b/arch/x86/include/uapi/asm/svm.h
+index 010a45c9f6147f8c2c3210d58cde36f6e41bcce2..60b7a52f6f7e0f83ae460bef022fe2e59b6f8143 100644
+--- a/arch/x86/include/uapi/asm/svm.h
++++ b/arch/x86/include/uapi/asm/svm.h
+@@ -117,6 +117,15 @@
+ #define SVM_VMGEXIT_AP_CREATE_ON_INIT		0
+ #define SVM_VMGEXIT_AP_CREATE			1
+ #define SVM_VMGEXIT_AP_DESTROY			2
++#define SVM_VMGEXIT_HVDB_PAGE			0x80000014ull
++#define SVM_VMGEXIT_HVDB_GET_PREFERRED		0
++#define SVM_VMGEXIT_HVDB_SET			1
++#define SVM_VMGEXIT_HVDB_QUERY			2
++#define SVM_VMGEXIT_HVDB_CLEAR			3
++#define SVM_VMGEXIT_HV_IPI                      0x80000015ull
++#define SVM_VMGEXIT_AP_VMPL_MASK		GENMASK(19, 16)
++#define SVM_VMGEXIT_AP_VMPL_SHIFT		16
++#define SVM_VMGEXIT_GET_APIC_IDS		0x80000017ull
+ #define SVM_VMGEXIT_SNP_RUN_VMPL		0x80000018ull
+ #define SVM_VMGEXIT_SAVIC			0x8000001aull
+ #define SVM_VMGEXIT_SAVIC_REGISTER_GPA		0
+diff --git a/arch/x86/kvm/svm/nested.c b/arch/x86/kvm/svm/nested.c
+index b340dc9991adb4cace69e2c09ef8636690755926..09b57ea115b0286f9a1b17d4f4af218b3736cdf9 100644
+--- a/arch/x86/kvm/svm/nested.c
++++ b/arch/x86/kvm/svm/nested.c
+@@ -156,6 +156,22 @@ void nested_vmcb02_recalc_intercepts(struct vcpu_svm *svm)
+ 	for (i = 0; i < MAX_INTERCEPT; i++)
+ 		vmcb02->control.intercepts[i] |= vmcb12_ctrl->intercepts[i];
+ 
++	/*
++	 * KVM arms the descriptor-table load intercepts in vmcb01 to divert
++	 * L1's loads into Hyper-V register-intercept exits (see
++	 * hv_divert_dt_write()); they do not apply to L2.  Drop them from
++	 * vmcb02 unless L1 wants the intercept itself, matching the
++	 * SECONDARY_EXEC_DESC strip in VMX's prepare_vmcs02().
++	 */
++	if (!vmcb12_is_intercept(vmcb12_ctrl, INTERCEPT_LOAD_IDTR))
++		vmcb_clr_intercept(&vmcb02->control, INTERCEPT_LOAD_IDTR);
++	if (!vmcb12_is_intercept(vmcb12_ctrl, INTERCEPT_LOAD_GDTR))
++		vmcb_clr_intercept(&vmcb02->control, INTERCEPT_LOAD_GDTR);
++	if (!vmcb12_is_intercept(vmcb12_ctrl, INTERCEPT_LOAD_LDTR))
++		vmcb_clr_intercept(&vmcb02->control, INTERCEPT_LOAD_LDTR);
++	if (!vmcb12_is_intercept(vmcb12_ctrl, INTERCEPT_LOAD_TR))
++		vmcb_clr_intercept(&vmcb02->control, INTERCEPT_LOAD_TR);
++
+ 	/* If SMI is not intercepted, ignore guest SMI intercept as well  */
+ 	if (!intercept_smi)
+ 		vmcb_clr_intercept(&vmcb02->control, INTERCEPT_SMI);
+diff --git a/arch/x86/kvm/svm/sev.c b/arch/x86/kvm/svm/sev.c
+index 6c6a6d663e29638ac8cd0f5da64fc1a3b1e221f4..e731f2392ca2ac2798521019f7b24bd887a51556 100644
+--- a/arch/x86/kvm/svm/sev.c
++++ b/arch/x86/kvm/svm/sev.c
+@@ -35,11 +35,16 @@
+ #include "svm_ops.h"
+ #include "cpuid.h"
+ #include "trace.h"
++#include "lapic.h"
+ 
+ #define GHCB_VERSION_MAX	2ULL
+ #define GHCB_VERSION_MIN	1ULL
+ 
+-#define GHCB_HV_FT_SUPPORTED	(GHCB_HV_FT_SNP | GHCB_HV_FT_SNP_AP_CREATION)
++#define GHCB_HV_FT_SUPPORTED	(GHCB_HV_FT_SNP			| \
++				 GHCB_HV_FT_SNP_AP_CREATION	| \
++				 GHCB_HV_FT_SNP_RINJ		| \
++				 GHCB_HV_FT_APIC_ID_LIST	| \
++				 GHCB_HV_FT_SNP_MULTI_VMPL)
+ 
+ /*
+  * The GHCB spec essentially states that all non-zero error codes other than
+@@ -63,6 +68,10 @@ module_param_named(sev_es, sev_es_enabled, bool, 0444);
+ static bool __ro_after_init sev_snp_enabled = true;
+ module_param_named(sev_snp, sev_snp_enabled, bool, 0444);
+ 
++/* enable/disable SEV-SNP Restricted Injection support */
++static bool sev_snp_restricted_injection_enabled = true;
++module_param_named(restricted_injection, sev_snp_restricted_injection_enabled, bool, 0444);
++
+ static unsigned int __ro_after_init nr_ciphertext_hiding_asids;
+ module_param_named(ciphertext_hiding_asids, nr_ciphertext_hiding_asids, uint, 0444);
+ 
+@@ -106,6 +115,7 @@ static unsigned long sev_me_mask;
+ static unsigned int nr_asids;
+ static unsigned long *sev_asid_bitmap;
+ static unsigned long *sev_reclaim_asid_bitmap;
++static unsigned int vmpl_levels;
+ 
+ static __always_inline void kvm_lockdep_assert_sev_lock_held(struct kvm *kvm)
+ {
+@@ -197,17 +207,16 @@ static inline bool is_mirroring_enc_context(struct kvm *kvm)
+ 
+ static bool sev_vcpu_has_debug_swap(struct vcpu_svm *svm)
+ {
+-	struct kvm_vcpu *vcpu = &svm->vcpu;
+-	struct kvm_sev_info *sev = to_kvm_sev_info(vcpu->kvm);
++	struct kvm_sev_info_plane *sev_plane = to_kvm_sev_info_plane(svm->vcpu.plane);
+ 
+-	return sev->vmsa_features & SVM_SEV_FEAT_DEBUG_SWAP;
++	return sev_plane->vmsa_features & SVM_SEV_FEAT_DEBUG_SWAP;
+ }
+ 
+ static bool snp_is_secure_tsc_enabled(struct kvm *kvm)
+ {
+-	struct kvm_sev_info *sev = to_kvm_sev_info(kvm);
++	struct kvm_sev_info_plane *sev_plane = to_kvm_sev_info_plane(kvm->planes[0]);
+ 
+-	return (sev->vmsa_features & SVM_SEV_FEAT_SECURE_TSC) &&
++	return (sev_plane->vmsa_features & SVM_SEV_FEAT_SECURE_TSC) &&
+ 	       !WARN_ON_ONCE(!sev_snp_guest(kvm));
+ }
+ 
+@@ -489,6 +498,7 @@ static int __sev_guest_init(struct kvm *kvm, struct kvm_sev_cmd *argp,
+ 			    struct kvm_sev_init *data,
+ 			    unsigned long vm_type)
+ {
++	struct kvm_sev_info_plane *sev_plane = to_kvm_sev_info_plane(kvm->planes[0]);
+ 	struct kvm_sev_info *sev = to_kvm_sev_info(kvm);
+ 	struct sev_platform_init_args init_args = {0};
+ 	bool es_active = vm_type != KVM_X86_SEV_VM;
+@@ -527,11 +537,11 @@ static int __sev_guest_init(struct kvm *kvm, struct kvm_sev_cmd *argp,
+ 
+ 	sev->active = true;
+ 	sev->es_active = es_active;
+-	sev->vmsa_features = data->vmsa_features;
++	sev_plane->vmsa_features = data->vmsa_features;
+ 	sev->ghcb_version = data->ghcb_version;
+ 
+ 	if (snp_active)
+-		sev->vmsa_features |= SVM_SEV_FEAT_SNP_ACTIVE;
++		sev_plane->vmsa_features |= SVM_SEV_FEAT_SNP_ACTIVE;
+ 
+ 	ret = sev_asid_new(sev, vm_type);
+ 	if (ret)
+@@ -569,7 +579,7 @@ e_free_asid:
+ 	sev_asid_free(sev);
+ 	sev->asid = 0;
+ e_no_asid:
+-	sev->vmsa_features = 0;
++	sev_plane->vmsa_features = 0;
+ 	sev->es_active = false;
+ 	sev->active = false;
+ 	return ret;
+@@ -924,14 +934,14 @@ e_unpin:
+ static int sev_es_sync_vmsa(struct vcpu_svm *svm)
+ {
+ 	struct kvm_vcpu *vcpu = &svm->vcpu;
+-	struct kvm_sev_info *sev = to_kvm_sev_info(vcpu->kvm);
++	struct kvm_sev_info_plane *sev_plane = to_kvm_sev_info_plane(vcpu->plane);
+ 	struct sev_es_save_area *save = svm->sev_es.vmsa;
+ 	struct xregs_state *xsave;
+ 	const u8 *s;
+ 	u8 *d;
+ 	int i;
+ 
+-	lockdep_assert_held(&vcpu->mutex);
++	lockdep_assert_held(kvm_vcpu_mutex(vcpu));
+ 
+ 	if (vcpu->arch.guest_state_protected)
+ 		return -EINVAL;
+@@ -975,7 +985,7 @@ static int sev_es_sync_vmsa(struct vcpu_svm *svm)
+ 	save->xss  = svm->vcpu.arch.ia32_xss;
+ 	save->dr6  = svm->vcpu.arch.dr6;
+ 
+-	save->sev_features = sev->vmsa_features;
++	save->sev_features = sev_plane->vmsa_features;
+ 
+ 	/*
+ 	 * Skip FPU and AVX setup with KVM_SEV_ES_INIT to avoid
+@@ -2019,6 +2029,8 @@ static void sev_unlock_two_vms(struct kvm *dst_kvm, struct kvm *src_kvm)
+ 
+ static void sev_migrate_from(struct kvm *dst_kvm, struct kvm *src_kvm)
+ {
++	struct kvm_sev_info_plane *dst_plane = to_kvm_sev_info_plane(dst_kvm->planes[0]);
++	struct kvm_sev_info_plane *src_plane = to_kvm_sev_info_plane(src_kvm->planes[0]);
+ 	struct kvm_sev_info *dst = to_kvm_sev_info(dst_kvm);
+ 	struct kvm_sev_info *src = to_kvm_sev_info(src_kvm);
+ 	struct kvm_vcpu *dst_vcpu, *src_vcpu;
+@@ -2032,7 +2044,7 @@ static void sev_migrate_from(struct kvm *dst_kvm, struct kvm *src_kvm)
+ 	dst->pages_locked = src->pages_locked;
+ 	dst->enc_context_owner = src->enc_context_owner;
+ 	dst->es_active = src->es_active;
+-	dst->vmsa_features = src->vmsa_features;
++	dst_plane->vmsa_features = src_plane->vmsa_features;
+ 
+ 	src->asid = 0;
+ 	src->active = false;
+@@ -3093,6 +3105,9 @@ void __init sev_hardware_setup(void)
+ 	/* Set encryption bit location for SEV-ES guests */
+ 	sev_enc_bit = ebx & 0x3f;
+ 
++	/* Get the number of supported VMPL levels */
++	vmpl_levels = (ebx >> 12) & 0xf;
++
+ 	/* Maximum number of encrypted guests supported simultaneously */
+ 	max_sev_asid = ecx;
+ 	if (!max_sev_asid)
+@@ -3207,9 +3222,10 @@ out:
+ 										"disabled",
+ 			min_sev_es_asid, max_sev_es_asid);
+ 	if (boot_cpu_has(X86_FEATURE_SEV_SNP))
+-		pr_info("SEV-SNP %s (ASIDs %u - %u)\n",
++		pr_info("SEV-SNP %s (ASIDs %u - %u), VMPL Levels %u\n",
+ 			str_enabled_disabled(sev_snp_supported),
+-			min_snp_asid, max_snp_asid);
++			min_snp_asid, max_snp_asid,
++			vmpl_levels);
+ 
+ 	sev_enabled = sev_supported;
+ 	sev_es_enabled = sev_es_supported;
+@@ -3223,6 +3239,12 @@ out:
+ 
+ 	if (sev_snp_enabled && tsc_khz && cpu_feature_enabled(X86_FEATURE_SNP_SECURE_TSC))
+ 		sev_supported_vmsa_features |= SVM_SEV_FEAT_SECURE_TSC;
++
++	if (!sev_snp_enabled || !cpu_feature_enabled(X86_FEATURE_RESTRICTED_INJECTION))
++		sev_snp_restricted_injection_enabled = false;
++
++	if (sev_snp_restricted_injection_enabled)
++		sev_supported_vmsa_features |= SVM_SEV_FEAT_RESTRICTED_INJECTION;
+ }
+ 
+ void sev_hardware_unsetup(void)
+@@ -3496,13 +3518,23 @@ static int sev_es_validate_vmgexit(struct vcpu_svm *svm)
+ 		if (!kvm_ghcb_sw_scratch_is_valid(svm))
+ 			goto vmgexit_err;
+ 		break;
+-	case SVM_VMGEXIT_AP_CREATION:
++	case SVM_VMGEXIT_AP_CREATION: {
++		unsigned int request;
++
+ 		if (!is_sev_snp_guest(vcpu))
+ 			goto vmgexit_err;
+-		if (lower_32_bits(control->exit_info_1) != SVM_VMGEXIT_AP_DESTROY)
++
++		request = lower_32_bits(control->exit_info_1);
++		request &= ~SVM_VMGEXIT_AP_VMPL_MASK;
++		if (request != SVM_VMGEXIT_AP_DESTROY)
+ 			if (!kvm_ghcb_rax_is_valid(svm))
+ 				goto vmgexit_err;
+ 		break;
++	}
++	case SVM_VMGEXIT_GET_APIC_IDS:
++		if (!kvm_ghcb_rax_is_valid(svm))
++			goto vmgexit_err;
++		break;
+ 	case SVM_VMGEXIT_NMI_COMPLETE:
+ 	case SVM_VMGEXIT_AP_HLT_LOOP:
+ 	case SVM_VMGEXIT_AP_JUMP_TABLE:
+@@ -3522,6 +3554,18 @@ static int sev_es_validate_vmgexit(struct vcpu_svm *svm)
+ 		    control->exit_info_1 == control->exit_info_2)
+ 			goto vmgexit_err;
+ 		break;
++	case SVM_VMGEXIT_HVDB_PAGE:
++		if (!is_sev_snp_guest(vcpu))
++			goto vmgexit_err;
++		break;
++	case SVM_VMGEXIT_HV_IPI:
++		if (!sev_snp_guest(vcpu->kvm))
++			goto vmgexit_err;
++		break;
++	case SVM_VMGEXIT_SNP_RUN_VMPL:
++		if (!sev_snp_guest(vcpu->kvm))
++			goto vmgexit_err;
++		break;
+ 	default:
+ 		reason = GHCB_ERR_INVALID_EVENT;
+ 		goto vmgexit_err;
+@@ -4123,8 +4167,26 @@ static void sev_snp_init_protected_guest_state(struct kvm_vcpu *vcpu)
+ 	/* Use the new VMSA */
+ 	svm->vmcb->control.vmsa_pa = pfn_to_hpa(pfn);
+ 
++	/*
++	 * The vCPU may not have gone through the LAUNCH_UPDATE process, so mark
++	 * the guest state as protected.
++	 */
++	vcpu->arch.guest_state_protected = true;
++
++	/*
++	 * SEV-ES guest mandates LBR Virtualization to be _always_ ON. Enable it
++	 * only after setting guest_state_protected because KVM_SET_MSRS allows
++	 * dynamic toggling of LBRV (for performance reason) on write access to
++	 * MSR_IA32_DEBUGCTLMSR when guest_state_protected is not set.
++	 */
++	svm_enable_lbrv(vcpu);
++
+ 	/* Mark the vCPU as runnable */
+-	kvm_set_mp_state(vcpu, KVM_MP_STATE_RUNNABLE);
++	if (svm->sev_es.snp_ap_runnable) {
++		kvm_set_mp_state(vcpu, KVM_MP_STATE_RUNNABLE);
++	} else {
++		kvm_set_mp_state(vcpu, KVM_MP_STATE_UNINITIALIZED);
++	}
+ 
+ 	/*
+ 	 * gmem pages aren't currently migratable, but if this ever changes
+@@ -4134,36 +4196,87 @@ static void sev_snp_init_protected_guest_state(struct kvm_vcpu *vcpu)
+ 	kvm_release_page_clean(page);
+ }
+ 
+-static int sev_snp_ap_creation(struct vcpu_svm *svm)
++static unsigned int get_ap_creation_request(struct vcpu_svm *svm)
+ {
+-	struct kvm_sev_info *sev = to_kvm_sev_info(svm->vcpu.kvm);
+-	struct kvm_vcpu *vcpu = &svm->vcpu;
+-	struct kvm_vcpu *target_vcpu;
+-	struct vcpu_svm *target_svm;
+-	unsigned int request;
++//	struct kvm_sev_info_plane *sev_plane = to_kvm_sev_info_plane(svm->vcpu.plane);
++//	struct kvm_vcpu *vcpu = &svm->vcpu;
++	unsigned int req = lower_32_bits(svm->vmcb->control.exit_info_1);
++
++	return req & ~SVM_VMGEXIT_AP_VMPL_MASK;
++}
++
++static unsigned int get_ap_creation_vmpl(struct vcpu_svm *svm)
++{
++	unsigned int req = lower_32_bits(svm->vmcb->control.exit_info_1);
++
++	return (req & SVM_VMGEXIT_AP_VMPL_MASK) >> SVM_VMGEXIT_AP_VMPL_SHIFT;
++}
++
++static unsigned int get_ap_creation_apic_id(struct vcpu_svm *svm)
++{
++	return upper_32_bits(svm->vmcb->control.exit_info_1);
++}
++
++#define SVM_SEV_VMPL_MAX	4
++
++static int sev_snp_ap_creation(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *target_svm = NULL, *svm = to_svm(vcpu);
++	struct kvm_sev_info_plane *target_sev_plane = NULL;
++	struct kvm_plane *target_plane = NULL;
++	struct kvm_vcpu *target_vcpu = NULL;
+ 	unsigned int apic_id;
++	unsigned int request;
++	unsigned int vmpl;
+ 
+-	request = lower_32_bits(svm->vmcb->control.exit_info_1);
+-	apic_id = upper_32_bits(svm->vmcb->control.exit_info_1);
++	request = get_ap_creation_request(svm);
++	apic_id = get_ap_creation_apic_id(svm);
++	vmpl = get_ap_creation_vmpl(svm);
+ 
+-	/* Validate the APIC ID */
+-	target_vcpu = kvm_get_vcpu_by_id(vcpu->kvm, apic_id);
+-	if (!target_vcpu) {
+-		vcpu_unimpl(vcpu, "vmgexit: invalid AP APIC ID [%#x] from guest\n",
+-			    apic_id);
++	/* Validate the requested VMPL level */
++	if (vmpl >= SVM_SEV_VMPL_MAX) {
++		vcpu_unimpl(vcpu, "vmgexit: invalid VMPL level [%u] from guest\n",
++			    vmpl);
+ 		return -EINVAL;
+ 	}
++	vmpl = array_index_nospec(vmpl, SVM_SEV_VMPL_MAX);
++
++	/* Obtain the target plane and vCPU */
++	target_plane = vcpu->kvm->planes[vmpl];
++	if (target_plane) {
++		target_vcpu = plane_get_vcpu(target_plane, apic_id);
++	} else {
++		target_vcpu = NULL;
++	}
++
++	/* Request user-space to create target plane VCPU if it does not exist */
++	if (!target_plane || !target_vcpu) {
++		vcpu->arch.complete_userspace_io = sev_snp_ap_creation;
++		return kvm_request_create_plane(vcpu, vmpl, apic_id);
++	}
+ 
+ 	target_svm = to_svm(target_vcpu);
++	target_sev_plane = &to_kvm_svm_plane(target_svm->vcpu.plane)->sev_info_plane;
+ 
+ 	guard(mutex)(&target_svm->sev_es.snp_vmsa_mutex);
+ 
++	/* VMPL0 can only be replaced by another vCPU running VMPL0 */
++	if (vmpl == SVM_SEV_VMPL0 &&
++	    (vcpu == target_vcpu || vcpu->plane_level != SVM_SEV_VMPL0)) {
++		vcpu_unimpl(vcpu, "vmgexit: VMPL0 AP action not allowed\n");
++		return -EINVAL;
++	}
++
+ 	switch (request) {
+ 	case SVM_VMGEXIT_AP_CREATE_ON_INIT:
+ 	case SVM_VMGEXIT_AP_CREATE:
+-		if (vcpu->arch.regs[VCPU_REGS_RAX] != sev->vmsa_features) {
++		/* Initialize target planes SEV features if necessary */
++		if (target_sev_plane->vmsa_features == 0)
++			target_sev_plane->vmsa_features = vcpu->arch.regs[VCPU_REGS_RAX];
++
++		if (vcpu->arch.regs[VCPU_REGS_RAX] != target_sev_plane->vmsa_features) {
+ 			vcpu_unimpl(vcpu, "vmgexit: mismatched AP sev_features [%#lx] != [%#llx] from guest\n",
+-				    vcpu->arch.regs[VCPU_REGS_RAX], sev->vmsa_features);
++				    vcpu->arch.regs[VCPU_REGS_RAX], target_sev_plane->vmsa_features);
+ 			return -EINVAL;
+ 		}
+ 
+@@ -4198,16 +4311,18 @@ static int sev_snp_ap_creation(struct vcpu_svm *svm)
+ 		return -EINVAL;
+ 	}
+ 
++	/* Signal the vCPU to update its state */
++	kvm_make_request(KVM_REQ_UPDATE_PROTECTED_GUEST_STATE, target_vcpu);
++
+ 	target_svm->sev_es.snp_ap_waiting_for_reset = true;
++	target_svm->sev_es.snp_ap_runnable = (request == SVM_VMGEXIT_AP_CREATE);
+ 
+-	/*
+-	 * Unless Creation is deferred until INIT, signal the vCPU to update
+-	 * its state.
+-	 */
+-	if (request != SVM_VMGEXIT_AP_CREATE_ON_INIT)
+-		kvm_make_request_and_kick(KVM_REQ_UPDATE_PROTECTED_GUEST_STATE, target_vcpu);
++	if (request == SVM_VMGEXIT_AP_CREATE)
++		kvm_make_request(KVM_REQ_PLANE_RESCHED, target_vcpu);
+ 
+-	return 0;
++	kvm_vcpu_kick(target_vcpu);
++
++	return 1;
+ }
+ 
+ static int snp_handle_guest_req(struct vcpu_svm *svm, gpa_t req_gpa, gpa_t resp_gpa)
+@@ -4341,6 +4456,192 @@ request_invalid:
+ 	return 1; /* resume guest */
+ }
+ 
++static int sev_snp_hv_doorbell_page(struct vcpu_svm *svm)
++{
++	struct kvm_vcpu *vcpu = &svm->vcpu;
++	struct kvm_host_map hvdb_map;
++	gpa_t hvdb_gpa;
++	u64 request;
++
++	if (!is_sev_snp_guest(vcpu))
++		return -EINVAL;
++
++	request = svm->vmcb->control.exit_info_1;
++	hvdb_gpa = svm->vmcb->control.exit_info_2;
++
++	switch (request) {
++	case SVM_VMGEXIT_HVDB_GET_PREFERRED:
++		ghcb_set_sw_exit_info_2(svm->sev_es.ghcb, ~0ULL);
++		break;
++	case SVM_VMGEXIT_HVDB_SET:
++		svm->sev_es.hvdb_gpa = INVALID_PAGE;
++
++		if (!PAGE_ALIGNED(hvdb_gpa)) {
++			vcpu_unimpl(vcpu, "vmgexit: unaligned #HV doorbell page address [%#llx] from guest\n",
++				    hvdb_gpa);
++			return -EINVAL;
++		}
++
++		if (!page_address_valid(vcpu, hvdb_gpa)) {
++			vcpu_unimpl(vcpu, "vmgexit: invalid #HV doorbell page address [%#llx] from guest\n",
++				    hvdb_gpa);
++			return -EINVAL;
++		}
++
++		/* Map and unmap the GPA just to be sure the GPA is valid */
++		if (kvm_vcpu_map(vcpu, gpa_to_gfn(hvdb_gpa), &hvdb_map)) {
++			vcpu_unimpl(vcpu, "vmgexit: error mapping #HV doorbell page [%#llx] from guest\n",
++				    hvdb_gpa);
++			return -EINVAL;
++		}
++		kvm_vcpu_unmap(vcpu, &hvdb_map);
++
++		svm->sev_es.hvdb_gpa = hvdb_gpa;
++		fallthrough;
++	case SVM_VMGEXIT_HVDB_QUERY:
++		ghcb_set_sw_exit_info_2(svm->sev_es.ghcb, svm->sev_es.hvdb_gpa);
++		break;
++	case SVM_VMGEXIT_HVDB_CLEAR:
++		svm->sev_es.hvdb_gpa = INVALID_PAGE;
++		break;
++	default:
++		svm->sev_es.hvdb_gpa = INVALID_PAGE;
++
++		vcpu_unimpl(vcpu, "vmgexit: invalid #HV doorbell page request [%#llx] from guest\n",
++			    request);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static int sev_snp_hv_ipi(struct vcpu_svm *svm)
++{
++	struct kvm_vcpu *vcpu = &svm->vcpu;
++	u64 icr_info;
++
++	if (!sev_snp_guest(vcpu->kvm))
++		return -EINVAL;
++
++	icr_info = svm->vmcb->control.exit_info_1;
++
++	if (kvm_xapic_x2apic_send_ipi(vcpu, icr_info))
++		return -EINVAL;
++
++	return 0;
++}
++
++struct sev_apic_id_desc {
++	u32	num_entries;
++	u32	apic_ids[];
++};
++
++static void sev_get_apic_ids(struct vcpu_svm *svm)
++{
++	struct ghcb *ghcb = svm->sev_es.ghcb;
++	struct kvm_vcpu *vcpu = &svm->vcpu, *loop_vcpu;
++	struct kvm *kvm = vcpu->kvm;
++	unsigned int id_desc_size;
++	struct sev_apic_id_desc *desc;
++	struct page *page;
++	gpa_t gpa;
++	u64 pages;
++	unsigned long i;
++	int n;
++
++	pages = vcpu->arch.regs[VCPU_REGS_RAX];
++
++	/* Each APIC ID is 32-bits in size, so make sure there is room */
++	n = atomic_read(&kvm->online_vcpus);
++	/*TODO: is this possible? */
++	if (n < 0)
++		return;
++
++	id_desc_size = sizeof(*desc);
++	id_desc_size += n * sizeof(desc->apic_ids[0]);
++	if (id_desc_size > (pages * PAGE_SIZE)) {
++		vcpu->arch.regs[VCPU_REGS_RAX] = PFN_UP(id_desc_size);
++		return;
++	}
++
++	gpa = svm->vmcb->control.exit_info_1;
++
++	ghcb_set_sw_exit_info_1(ghcb, 2);
++	ghcb_set_sw_exit_info_2(ghcb, 5);
++
++	if (!page_address_valid(vcpu, gpa))
++		return;
++
++	page = gfn_to_page(kvm, gpa_to_gfn(gpa));
++	kvm_release_page_unused(page);
++	if (!page)
++		return;
++
++	if (!pages)
++		return;
++
++	/* Allocate a buffer to hold the APIC IDs */
++	desc = kvzalloc(id_desc_size, GFP_KERNEL_ACCOUNT);
++	if (!desc)
++		return;
++
++	desc->num_entries = n;
++	kvm_for_each_vcpu(i, loop_vcpu, kvm) {
++		/*TODO: is this possible? */
++		if (i >= n)
++			break;
++
++		desc->apic_ids[i] = loop_vcpu->vcpu_id;
++	}
++
++	if (!kvm_write_guest(kvm, gpa, desc, id_desc_size)) {
++		/* IDs were successfully written */
++		ghcb_set_sw_exit_info_1(ghcb, 0);
++		ghcb_set_sw_exit_info_2(ghcb, 0);
++	}
++
++	kvfree(desc);
++}
++
++static int __sev_snp_run_vmpl(struct vcpu_svm *svm, unsigned int vmpl)
++{
++	struct kvm_vcpu *vcpu = &svm->vcpu;
++	struct kvm_vcpu *target = vcpu->common->vcpus[vmpl];
++	struct vcpu_svm *target_svm = to_svm(target);
++
++	if (!target)
++		return -EINVAL;
++
++	/* Mark current plane as stopped so it is not selected */
++	kvm_set_mp_state(target, KVM_MP_STATE_RUNNABLE);
++	/* In case KVM_REQ_UPDATE_PROTECTED_GUEST_STATE is set - mark the new VMSA as runnable */
++	target_svm->sev_es.snp_ap_runnable = true;
++	kvm_vcpu_set_plane_runnable(target);
++	kvm_vcpu_set_plane_stopped(vcpu);
++
++	kvm_make_request(KVM_REQ_PLANE_RESCHED, vcpu);
++
++	return 1;
++}
++
++static int sev_snp_run_vmpl(struct vcpu_svm *svm)
++{
++	struct ghcb *ghcb = svm->sev_es.ghcb;
++	struct kvm_vcpu *vcpu = &svm->vcpu;
++	unsigned int vmpl;
++
++	vmpl = lower_32_bits(svm->vmcb->control.exit_info_1);
++	if (vmpl >= SVM_SEV_VMPL_MAX) {
++		vcpu_unimpl(vcpu, "vmgexit: invalid VMPL level [%u] from guest\n", vmpl);
++		return -EINVAL;
++	}
++
++	ghcb_set_sw_exit_info_1(ghcb, 0);
++	ghcb_set_sw_exit_info_2(ghcb, 0);
++
++	return __sev_snp_run_vmpl(svm, vmpl);
++}
++
+ static int sev_handle_vmgexit_msr_protocol(struct vcpu_svm *svm)
+ {
+ 	struct vmcb_control_area *control = &svm->vmcb->control;
+@@ -4452,6 +4753,27 @@ static int sev_handle_vmgexit_msr_protocol(struct vcpu_svm *svm)
+ 
+ 		ret = snp_begin_psc_msr(svm, control->ghcb_gpa);
+ 		break;
++	case GHCB_MSR_VMPL_REQ: {
++		unsigned int vmpl;
++
++		if (!sev_snp_guest(vcpu->kvm))
++			goto out_terminate;
++
++		vmpl = get_ghcb_msr_bits(svm, GHCB_MSR_VMPL_LEVEL_MASK, GHCB_MSR_VMPL_LEVEL_POS);
++
++		set_ghcb_msr_bits(svm, 0, GHCB_MSR_VMPL_ERROR_MASK, GHCB_MSR_VMPL_ERROR_POS);
++		set_ghcb_msr_bits(svm, 0, GHCB_MSR_VMPL_RSVD_MASK, GHCB_MSR_VMPL_RSVD_POS);
++		set_ghcb_msr_bits(svm, GHCB_MSR_VMPL_RESP, GHCB_MSR_INFO_MASK, GHCB_MSR_INFO_POS);
++
++		if (vmpl >= SVM_SEV_VMPL_MAX) {
++			vcpu_unimpl(vcpu, "vmgexit: invalid VMPL level [%u] from guest\n", vmpl);
++			set_ghcb_msr_bits(svm, 1, GHCB_MSR_VMPL_ERROR_MASK, GHCB_MSR_VMPL_ERROR_POS);
++			break;
++		}
++
++		ret = __sev_snp_run_vmpl(svm, vmpl);
++		break;
++	}
+ 	case GHCB_MSR_TERM_REQ: {
+ 		u64 reason_set, reason_code;
+ 
+@@ -4604,12 +4926,11 @@ int sev_handle_vmgexit(struct kvm_vcpu *vcpu)
+ 		ret = snp_begin_psc(svm);
+ 		break;
+ 	case SVM_VMGEXIT_AP_CREATION:
+-		ret = sev_snp_ap_creation(svm);
+-		if (ret) {
++		ret = sev_snp_ap_creation(vcpu);
++		if (ret < 0) {
+ 			svm_vmgexit_bad_input(svm, GHCB_ERR_INVALID_INPUT);
++			ret = 1;
+ 		}
+-
+-		ret = 1;
+ 		break;
+ 	case SVM_VMGEXIT_GUEST_REQUEST:
+ 		ret = snp_handle_guest_req(svm, control->exit_info_1, control->exit_info_2);
+@@ -4617,6 +4938,32 @@ int sev_handle_vmgexit(struct kvm_vcpu *vcpu)
+ 	case SVM_VMGEXIT_EXT_GUEST_REQUEST:
+ 		ret = snp_handle_ext_guest_req(svm, control->exit_info_1, control->exit_info_2);
+ 		break;
++	case SVM_VMGEXIT_HVDB_PAGE:
++		if (sev_snp_hv_doorbell_page(svm)) {
++			ghcb_set_sw_exit_info_1(svm->sev_es.ghcb, 2);
++			ghcb_set_sw_exit_info_2(svm->sev_es.ghcb, GHCB_ERR_INVALID_INPUT);
++		}
++
++		ret = 1;
++		break;
++	case SVM_VMGEXIT_HV_IPI:
++		if (sev_snp_hv_ipi(svm)) {
++			ghcb_set_sw_exit_info_1(svm->sev_es.ghcb, 2);
++			ghcb_set_sw_exit_info_2(svm->sev_es.ghcb, GHCB_ERR_INVALID_INPUT);
++		}
++		ret = 1;
++		break;
++	case SVM_VMGEXIT_GET_APIC_IDS:
++		sev_get_apic_ids(svm);
++		ret = 1;
++		break;
++	case SVM_VMGEXIT_SNP_RUN_VMPL:
++		ret = sev_snp_run_vmpl(svm);
++		if (ret < 0) {
++			svm_vmgexit_bad_input(svm, GHCB_ERR_INVALID_INPUT);
++			ret = 1;
++		}
++		break;
+ 	case SVM_VMGEXIT_UNSUPPORTED_EVENT:
+ 		vcpu_unimpl(vcpu,
+ 			    "vmgexit: unsupported event - exit_info_1=%#llx, exit_info_2=%#llx\n",
+@@ -4702,10 +5049,21 @@ void sev_vcpu_after_set_cpuid(struct vcpu_svm *svm)
+ 		vcpu->arch.reserved_gpa_bits &= ~(1UL << (best->ebx & 0x3f));
+ }
+ 
++static void sev_snp_init_vmcb(struct vcpu_svm *svm)
++{
++	struct kvm_sev_info_plane *sev_plane = &to_kvm_svm_plane(svm->vcpu.plane)->sev_info_plane;
++
++	/* V_NMI is not supported when Restricted Injection is enabled */
++	if (sev_plane->vmsa_features & SVM_SEV_FEAT_RESTRICTED_INJECTION)
++		svm->vmcb->control.int_ctl &= ~V_NMI_ENABLE_MASK;
++}
++
+ static void sev_es_init_vmcb(struct vcpu_svm *svm, bool init_event)
+ {
++	struct kvm_sev_info_plane *sev_plane = to_kvm_sev_info_plane(svm->vcpu.plane);
+ 	struct kvm_sev_info *sev = to_kvm_sev_info(svm->vcpu.kvm);
+ 	struct vmcb *vmcb = svm->vmcb01.ptr;
++	struct kvm_vcpu *vcpu = &svm->vcpu;
+ 
+ 	svm->vmcb->control.misc_ctl |= SVM_MISC_ENABLE_SEV_ES;
+ 
+@@ -4724,7 +5082,7 @@ static void sev_es_init_vmcb(struct vcpu_svm *svm, bool init_event)
+ 	}
+ 
+ 	if (cpu_feature_enabled(X86_FEATURE_ALLOWED_SEV_FEATURES))
+-		svm->vmcb->control.allowed_sev_features = sev->vmsa_features |
++		svm->vmcb->control.allowed_sev_features = sev_plane->vmsa_features |
+ 							  VMCB_ALLOWED_SEV_FEATURES_VALID;
+ 
+ 	/* Can't intercept CR register access, HV can't modify CR registers */
+@@ -4772,6 +5130,8 @@ static void sev_es_init_vmcb(struct vcpu_svm *svm, bool init_event)
+ 		set_ghcb_msr(svm, GHCB_MSR_SEV_INFO((__u64)sev->ghcb_version,
+ 						    GHCB_VERSION_MIN,
+ 						    sev_enc_bit));
++	if (is_sev_snp_guest(vcpu))
++		sev_snp_init_vmcb(svm);
+ }
+ 
+ void sev_init_vmcb(struct vcpu_svm *svm, bool init_event)
+@@ -5309,3 +5669,201 @@ void sev_free_decrypted_vmsa(struct kvm_vcpu *vcpu, struct vmcb_save_area *vmsa)
+ 
+ 	free_page((unsigned long)vmsa);
+ }
++
++static void prepare_hv_injection(struct vcpu_svm *svm, struct hvdb *hvdb)
++{
++	if (hvdb->events.no_further_signal)
++		return;
++
++	svm->vmcb->control.event_inj = HV_VECTOR |
++				       SVM_EVTINJ_TYPE_EXEPT |
++				       SVM_EVTINJ_VALID;
++	svm->vmcb->control.event_inj_err = 0;
++
++	hvdb->events.no_further_signal = 1;
++}
++
++static void unmap_hvdb(struct kvm_vcpu *vcpu, struct kvm_host_map *map)
++{
++	kvm_vcpu_unmap(vcpu, map);
++}
++
++static struct hvdb *map_hvdb(struct kvm_vcpu *vcpu, struct kvm_host_map *map)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++
++	if (!VALID_PAGE(svm->sev_es.hvdb_gpa))
++		return NULL;
++
++	if (kvm_vcpu_map(vcpu, gpa_to_gfn(svm->sev_es.hvdb_gpa), map)) {
++		vcpu_unimpl(vcpu, "snp: error mapping #HV doorbell page [%#llx] from guest\n",
++			    svm->sev_es.hvdb_gpa);
++
++		return NULL;
++	}
++
++	return map->hva;
++}
++
++static void __sev_snp_inject(enum inject_type type, struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	struct kvm_host_map hvdb_map;
++	struct hvdb *hvdb;
++
++	hvdb = map_hvdb(vcpu, &hvdb_map);
++	if (!hvdb) {
++		WARN_ONCE(1, "Restricted Injection enabled, hvdb page mapping failed\n");
++		return;
++	}
++
++	if (type == INJECT_NMI)
++		hvdb->events.nmi = 1;
++	else if (type == INJECT_MCE)
++		hvdb->events.mce = 1;
++	else
++		hvdb->events.vector = vcpu->arch.interrupt.nr;
++
++	prepare_hv_injection(svm, hvdb);
++
++	unmap_hvdb(vcpu, &hvdb_map);
++}
++
++bool sev_snp_queue_exception(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++
++	if (!sev_snp_is_rinj_active(vcpu))
++		return false;
++
++	if (vcpu->arch.exception.vector == MC_VECTOR) {
++		__sev_snp_inject(INJECT_MCE, vcpu);
++		return true;
++	}
++
++	/*
++	 * Restricted Injection is enabled, only #HV is supported.
++	 * If the vector is not HV_VECTOR, do not inject the exception,
++	 * then return true to skip the original injection path.
++	 */
++	if (WARN_ONCE(vcpu->arch.exception.vector != HV_VECTOR,
++		      "Restricted Injection enabled, exception vector %u injection not supported\n",
++		      vcpu->arch.exception.vector))
++		return true;
++
++	/*
++	 * An intercept likely occurred during #HV delivery, so re-inject it
++	 * using the current HVDB pending event values.
++	 */
++	svm->vmcb->control.event_inj = HV_VECTOR |
++				       SVM_EVTINJ_TYPE_EXEPT |
++				       SVM_EVTINJ_VALID;
++	svm->vmcb->control.event_inj_err = 0;
++
++	return true;
++}
++
++bool sev_snp_inject(enum inject_type type, struct kvm_vcpu *vcpu)
++{
++	if (!sev_snp_is_rinj_active(vcpu))
++		return false;
++
++	__sev_snp_inject(type, vcpu);
++
++	return true;
++}
++
++void sev_snp_cancel_injection(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++	struct kvm_host_map hvdb_map;
++	struct hvdb *hvdb;
++
++	if (!sev_snp_is_rinj_active(vcpu))
++		return;
++
++	if (!svm->vmcb->control.event_inj)
++		return;
++
++	if (WARN_ONCE((svm->vmcb->control.event_inj & SVM_EVTINJ_VEC_MASK) != HV_VECTOR,
++			"Restricted Injection enabled,  %u vector not supported\n",
++			svm->vmcb->control.event_inj & SVM_EVTINJ_VEC_MASK))
++		return;
++
++	/*
++	 * Copy the information in the doorbell page into the event injection
++	 * fields to complete the cancellation flow.
++	 */
++	hvdb = map_hvdb(vcpu, &hvdb_map);
++	if (!hvdb)
++		return;
++
++	if (!hvdb->events.pending_events) {
++		/* No pending events, then event_inj field should be 0 */
++		WARN_ON_ONCE(svm->vmcb->control.event_inj);
++		goto out;
++	}
++
++	/* Copy info back into event_inj field (replaces #HV) */
++	svm->vmcb->control.event_inj = SVM_EVTINJ_VALID;
++
++	/*
++	 * KVM only injects a single event each time (prepare_hv_injection),
++	 * so when events.nmi is true, the MCE and vector will be zero.
++	 */
++	if (hvdb->events.vector)
++		svm->vmcb->control.event_inj |= hvdb->events.vector |
++						SVM_EVTINJ_TYPE_INTR;
++
++	if (hvdb->events.nmi)
++		svm->vmcb->control.event_inj |= SVM_EVTINJ_TYPE_NMI;
++
++	if (hvdb->events.mce)
++		svm->vmcb->control.event_inj |= MC_VECTOR | SVM_EVTINJ_TYPE_EXEPT;
++
++	hvdb->events.pending_events = 0;
++
++out:
++	unmap_hvdb(vcpu, &hvdb_map);
++}
++
++/*
++ * sev_snp_blocked() is for each vector - interrupt, NMI and MCE.  It is
++ * checking if there is an interrupt handled by the guest when
++ * another interrupt is pending. So hvdb->events.vector will be used for
++ * checking while no_further_signal is signaling to the guest that a #HV
++ * is presented by the hypervisor. So no_further_signal is checked when
++ * a #HV needs to be presented to the guest.
++ */
++bool sev_snp_blocked(enum inject_type type, struct kvm_vcpu *vcpu)
++{
++	struct kvm_host_map hvdb_map;
++	struct hvdb *hvdb;
++	bool blocked;
++
++	/* Indicate interrupts are blocked if doorbell page can't be mapped */
++	hvdb = map_hvdb(vcpu, &hvdb_map);
++	if (!hvdb)
++		return true;
++
++	/* Indicate NMIs, MCEs and interrupts blocked based on guest acknowledgment */
++	if (type == INJECT_NMI)
++		blocked = hvdb->events.nmi;
++	else if (type == INJECT_MCE)
++		blocked = hvdb->events.mce;
++	else
++		blocked = !!hvdb->events.vector;
++
++	unmap_hvdb(vcpu, &hvdb_map);
++
++	return blocked;
++}
++
++int sev_snp_max_planes(struct kvm *kvm)
++{
++	/*
++	 * CPUID 0x8000001f EBX[15:12] is host-provided data; a zero there
++	 * must not report "no planes at all" (plane 0 always exists).
++	 */
++	return max(vmpl_levels, 1U);
++}
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+index e02a38da5296e34fa5469c5041f008c0479f0916..46ab1f8e330f6310c0c234568065038d21fcea88 100644
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -229,7 +229,7 @@ int svm_set_efer(struct kvm_vcpu *vcpu, u64 efer)
+ 			 * and only if the vCPU is actively running, e.g. to
+ 			 * avoid positives if userspace is stuffing state.
+ 			 */
+-			if (is_guest_mode(vcpu) && vcpu->wants_to_run)
++			if (is_guest_mode(vcpu) && vcpu->common->wants_to_run)
+ 				kvm_make_request(KVM_REQ_TRIPLE_FAULT, vcpu);
+ 
+ 			svm_leave_nested(vcpu);
+@@ -392,6 +392,9 @@ static void svm_inject_exception(struct kvm_vcpu *vcpu)
+ 	    svm_update_soft_interrupt_rip(vcpu, ex->vector))
+ 		return;
+ 
++	if (sev_snp_queue_exception(vcpu))
++		return;
++
+ 	svm->vmcb->control.event_inj = ex->vector
+ 		| SVM_EVTINJ_VALID
+ 		| (ex->has_error_code ? SVM_EVTINJ_VALID_ERR : 0)
+@@ -1277,6 +1280,9 @@ static void __svm_vcpu_reset(struct kvm_vcpu *vcpu)
+ 
+ 	svm->nmi_masked = false;
+ 	svm->awaiting_iret_completion = false;
++
++	if (is_sev_es_guest(vcpu))
++		svm->sev_es.hvdb_gpa = INVALID_PAGE;
+ }
+ 
+ static void svm_vcpu_reset(struct kvm_vcpu *vcpu, bool init_event)
+@@ -1469,7 +1475,7 @@ static void svm_prepare_host_switch(struct kvm_vcpu *vcpu)
+ 
+ static void svm_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
+ {
+-	if (vcpu->scheduled_out && !kvm_pause_in_guest(vcpu->kvm))
++	if (kvm_vcpu_scheduled_out(vcpu) && !kvm_pause_in_guest(vcpu->kvm))
+ 		shrink_ple_window(vcpu);
+ 
+ 	if (kvm_vcpu_apicv_active(vcpu))
+@@ -1842,7 +1848,7 @@ void svm_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ 	vmcb_mark_dirty(to_svm(vcpu)->vmcb, VMCB_CR);
+ 
+ 	if ((cr4 ^ old_cr4) & (X86_CR4_OSXSAVE | X86_CR4_PKE))
+-		vcpu->arch.cpuid_dynamic_bits_dirty = true;
++		cpuid_set_dirty(vcpu);
+ }
+ 
+ static void svm_set_segment(struct kvm_vcpu *vcpu,
+@@ -2006,12 +2012,89 @@ static int npf_interception(struct kvm_vcpu *vcpu)
+ 				svm->vmcb->control.insn_bytes : NULL,
+ 				svm->vmcb->control.insn_len);
+ 
++	/*
++	 * A plane-protection fault reflected to userspace becomes a TLFS
++	 * GPA intercept message carrying the faulting instruction's length
++	 * and bytes; see the equivalent harvest in handle_ept_violation().
++	 * Decode assists stash the raw fetch window (up to 15 bytes, not
++	 * the decoded length) in the VMCB for data accesses; run it
++	 * through the decoder to report the real length.  A fetch fault
++	 * stores no bytes, and the length of the branch that fetched the
++	 * faulting page is not architecturally available on SVM, so an
++	 * execute intercept reports length 0 (VMX hardware supplies the
++	 * fetching instruction's length there).
++	 */
++	if (rc == -EFAULT &&
++	    vcpu->run->exit_reason == KVM_EXIT_MEMORY_FAULT &&
++	    (vcpu->run->memory_fault.flags & KVM_MEMORY_EXIT_FLAG_PLANE_PROT)) {
++		unsigned int len = 0;
++
++		if (static_cpu_has(X86_FEATURE_DECODEASSISTS) &&
++		    svm->vmcb->control.insn_len &&
++		    x86_decode_emulated_instruction(vcpu, 0,
++						    svm->vmcb->control.insn_bytes,
++						    svm->vmcb->control.insn_len) ==
++								EMULATION_OK) {
++			struct x86_emulate_ctxt *ctxt = vcpu->arch.emulate_ctxt;
++
++			len = min_t(unsigned int, ctxt->_eip - ctxt->eip,
++				    sizeof(vcpu->run->memory_fault.insn_bytes));
++		}
++
++		vcpu->run->memory_fault.insn_len = len;
++		if (len) {
++			/*
++			 * Copy from the decoder's fetch cache, not from the
++			 * VMCB window: the decoder fetches any bytes beyond
++			 * the window from guest memory, so the decoded
++			 * length can exceed control.insn_len, and the
++			 * VMCB-sourced tail would be whatever an earlier
++			 * intercept left behind.
++			 */
++			memcpy(vcpu->run->memory_fault.insn_bytes,
++			       vcpu->arch.emulate_ctxt->fetch.data, len);
++			vcpu->run->memory_fault.flags |=
++				KVM_MEMORY_EXIT_FLAG_INSN_VALID;
++		}
++
++		/*
++		 * The reflected fault is delivered to the higher VTL like an
++		 * exception, and fault delivery gives the to-be-restarted
++		 * instruction RFLAGS.RF=1 (no instruction-breakpoint
++		 * re-trigger on the retry).  VMX saves the fault-adjusted RF
++		 * in guest RFLAGS on a fault-type exit and the TLFS message
++		 * carries that value; SVM saves RF as it was during
++		 * execution, so apply the fault adjustment by hand.
++		 *
++		 * Under NMI-window single-stepping the vmcb RFLAGS carries
++		 * KVM's own TF/RF, and the guest view lives in
++		 * nmi_singlestep_guest_rflags: set RF there too, or
++		 * svm_get_rflags() hides it from userspace and
++		 * disable_nmi_singlestep() wipes it from the vmcb when the
++		 * window closes.
++		 */
++		if (unlikely(svm->nmi_singlestep))
++			svm->nmi_singlestep_guest_rflags |= X86_EFLAGS_RF;
++		svm_set_rflags(vcpu, svm_get_rflags(vcpu) | X86_EFLAGS_RF);
++	}
++
+ 	if (rc > 0 && error_code & PFERR_GUEST_RMP_MASK)
+ 		sev_handle_rmp_fault(vcpu, gpa, error_code);
+ 
+ 	return rc;
+ }
+ 
++static int desc_interception(struct kvm_vcpu *vcpu)
++{
++	/*
++	 * Descriptor-table write exits are armed only while a higher VTL
++	 * has register intercepts on them (reg_intercept_control); the
++	 * emulator diverts the write into a register-intercept exit via
++	 * hv_divert_dt_write() instead of applying it.
++	 */
++	return kvm_emulate_instruction(vcpu, 0);
++}
++
+ static int db_interception(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_run *kvm_run = vcpu->run;
+@@ -3293,6 +3376,10 @@ static int (*const svm_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+ 	[SVM_EXIT_WRITE_CR3]			= cr_interception,
+ 	[SVM_EXIT_WRITE_CR4]			= cr_interception,
+ 	[SVM_EXIT_WRITE_CR8]			= cr8_write_interception,
++	[SVM_EXIT_IDTR_WRITE]			= desc_interception,
++	[SVM_EXIT_GDTR_WRITE]			= desc_interception,
++	[SVM_EXIT_LDTR_WRITE]			= desc_interception,
++	[SVM_EXIT_TR_WRITE]			= desc_interception,
+ 	[SVM_EXIT_READ_DR0]			= dr_interception,
+ 	[SVM_EXIT_READ_DR1]			= dr_interception,
+ 	[SVM_EXIT_READ_DR2]			= dr_interception,
+@@ -3732,6 +3819,9 @@ static void svm_inject_nmi(struct kvm_vcpu *vcpu)
+ {
+ 	struct vcpu_svm *svm = to_svm(vcpu);
+ 
++	if (sev_snp_inject(INJECT_NMI, vcpu))
++		goto status;
++
+ 	svm->vmcb->control.event_inj = SVM_EVTINJ_VALID | SVM_EVTINJ_TYPE_NMI;
+ 
+ 	if (svm->nmi_l1_to_l2)
+@@ -3746,6 +3836,8 @@ static void svm_inject_nmi(struct kvm_vcpu *vcpu)
+ 		svm->nmi_masked = true;
+ 		svm_set_iret_intercept(svm);
+ 	}
++
++status:
+ 	++vcpu->stat.nmi_injections;
+ }
+ 
+@@ -3815,9 +3907,11 @@ static void svm_inject_irq(struct kvm_vcpu *vcpu, bool reinjected)
+ 	}
+ 
+ 	trace_kvm_inj_virq(intr->nr, intr->soft, reinjected);
+-	++vcpu->stat.irq_injections;
+ 
+-	svm->vmcb->control.event_inj = intr->nr | SVM_EVTINJ_VALID | type;
++	if (!sev_snp_inject(INJECT_IRQ, vcpu))
++		svm->vmcb->control.event_inj = intr->nr | SVM_EVTINJ_VALID | type;
++
++	++vcpu->stat.irq_injections;
+ }
+ 
+ static void svm_fixup_nested_rips(struct kvm_vcpu *vcpu)
+@@ -3857,7 +3951,7 @@ void svm_complete_interrupt_delivery(struct kvm_vcpu *vcpu, int delivery_mode,
+ 	 * apic->apicv_active must be read after vcpu->mode.
+ 	 * Pairs with smp_store_release in vcpu_enter_guest.
+ 	 */
+-	bool in_guest_mode = (smp_load_acquire(&vcpu->mode) == IN_GUEST_MODE);
++	bool in_guest_mode = (kvm_vcpu_mode_acquire(vcpu) == IN_GUEST_MODE);
+ 
+ 	/* Note, this is called iff the local APIC is in-kernel. */
+ 	if (!READ_ONCE(vcpu->arch.apic->apicv_active)) {
+@@ -3960,6 +4054,9 @@ bool svm_nmi_blocked(struct kvm_vcpu *vcpu)
+ 	if (!gif_set(svm))
+ 		return true;
+ 
++	if (sev_snp_is_rinj_active(vcpu))
++		return sev_snp_blocked(INJECT_NMI, vcpu);
++
+ 	if (is_guest_mode(vcpu) && nested_exit_on_nmi(svm))
+ 		return false;
+ 
+@@ -3992,6 +4089,9 @@ bool svm_interrupt_blocked(struct kvm_vcpu *vcpu)
+ 	if (!gif_set(svm))
+ 		return true;
+ 
++	if (sev_snp_is_rinj_active(vcpu))
++		return sev_snp_blocked(INJECT_IRQ, vcpu);
++
+ 	if (is_guest_mode(vcpu)) {
+ 		/* As long as interrupts are being delivered...  */
+ 		if ((svm->nested.ctl.int_ctl & V_INTR_MASKING_MASK)
+@@ -4030,6 +4130,22 @@ static int svm_interrupt_allowed(struct kvm_vcpu *vcpu, bool for_injection)
+ 	return 1;
+ }
+ 
++bool svm_mce_blocked(struct kvm_vcpu *vcpu)
++{
++	if (sev_snp_is_rinj_active(vcpu))
++		return sev_snp_blocked(INJECT_MCE, vcpu);
++
++	return false;
++}
++
++static int svm_mce_allowed(struct kvm_vcpu *vcpu)
++{
++	if (svm_mce_blocked(vcpu))
++		return 0;
++
++	return 1;
++}
++
+ static void svm_enable_irq_window(struct kvm_vcpu *vcpu)
+ {
+ 	struct vcpu_svm *svm = to_svm(vcpu);
+@@ -4204,7 +4320,15 @@ static inline void sync_cr8_to_lapic(struct kvm_vcpu *vcpu)
+ 
+ 	if (!svm_is_intercept(svm, INTERCEPT_CR8_WRITE)) {
+ 		int cr8 = svm->vmcb->control.int_ctl & V_TPR_MASK;
+-		kvm_set_cr8(vcpu, cr8);
++
++		/*
++		 * Hardware changes V_TPR only on a guest CR8 write.  Pushing
++		 * an unchanged value into the APIC would zero TPR[3:0] (CR8
++		 * maps TPR[7:4] alone), wiping the low nibble of a TASKPRI
++		 * value the guest set through the APIC page or MSR.
++		 */
++		if (cr8 != svm->v_tpr_entry)
++			kvm_set_cr8(vcpu, cr8);
+ 	}
+ }
+ 
+@@ -4219,6 +4343,7 @@ static inline void sync_lapic_to_cr8(struct kvm_vcpu *vcpu)
+ 	cr8 = kvm_get_cr8(vcpu);
+ 	svm->vmcb->control.int_ctl &= ~V_TPR_MASK;
+ 	svm->vmcb->control.int_ctl |= cr8 & V_TPR_MASK;
++	svm->v_tpr_entry = cr8 & V_TPR_MASK;
+ }
+ 
+ static void svm_complete_soft_interrupt(struct kvm_vcpu *vcpu, u8 vector,
+@@ -4342,6 +4467,8 @@ static void svm_cancel_injection(struct kvm_vcpu *vcpu)
+ 	struct vcpu_svm *svm = to_svm(vcpu);
+ 	struct vmcb_control_area *control = &svm->vmcb->control;
+ 
++	sev_snp_cancel_injection(vcpu);
++
+ 	control->exit_int_info = control->event_inj;
+ 	control->exit_int_info_err = control->event_inj_err;
+ 	control->event_inj = 0;
+@@ -4655,6 +4782,49 @@ static bool svm_has_emulated_msr(struct kvm *kvm, u32 index)
+ 	return true;
+ }
+ 
++static int svm_update_hv_reg_intercepts(struct kvm_vcpu *vcpu)
++{
++	struct vcpu_svm *svm = to_svm(vcpu);
++
++	/*
++	 * Trap descriptor-table loads while a higher VTL has register
++	 * intercepts armed on them (reg_intercept_control), and stop
++	 * trapping when they are disarmed; the emulator diverts a trapped
++	 * load into a register-intercept exit (hv_divert_dt_write()).
++	 * VMX arms the all-or-nothing SECONDARY_EXEC_DESC; the SVM
++	 * intercepts are per-register but armed as a block to match, and
++	 * an exit the emulator does not divert applies the load normally.
++	 *
++	 * The intercepts are armed in vmcb01 only: an L2 descriptor load
++	 * is never diverted, and nested_vmcb02_recalc_intercepts() keeps
++	 * these bits out of vmcb02 unless L1 asked for them itself.
++	 */
++	if (kvm_hv_dt_intercepts_armed(vcpu)) {
++		/*
++		 * The diverted load needs full emulation, which encrypted
++		 * guests cannot have: on SEV-ES and SNP the emulator cannot
++		 * read the registers, so svm_check_emulate_instruction()
++		 * retries at the same RIP with the intercept still armed and
++		 * every descriptor-table load livelocks the vCPU; on plain
++		 * SEV there are no instruction bytes to decode and a valid
++		 * lgdt takes a spurious #UD.  Refuse to arm.
++		 */
++		if (is_sev_guest(vcpu))
++			return -EINVAL;
++
++		svm_set_intercept(svm, INTERCEPT_LOAD_IDTR);
++		svm_set_intercept(svm, INTERCEPT_LOAD_GDTR);
++		svm_set_intercept(svm, INTERCEPT_LOAD_LDTR);
++		svm_set_intercept(svm, INTERCEPT_LOAD_TR);
++	} else {
++		svm_clr_intercept(svm, INTERCEPT_LOAD_IDTR);
++		svm_clr_intercept(svm, INTERCEPT_LOAD_GDTR);
++		svm_clr_intercept(svm, INTERCEPT_LOAD_LDTR);
++		svm_clr_intercept(svm, INTERCEPT_LOAD_TR);
++	}
++	return 0;
++}
++
+ static void svm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
+ {
+ 	struct vcpu_svm *svm = to_svm(vcpu);
+@@ -4669,7 +4839,7 @@ static void svm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
+ 	 * XSS on VM-Enter/VM-Exit.  Failure to do so would effectively give
+ 	 * the guest read/write access to the host's XSS.
+ 	 */
+-	guest_cpu_cap_change(vcpu, X86_FEATURE_XSAVES,
++	guest_cpu_cap_change(vcpu->common, X86_FEATURE_XSAVES,
+ 			     boot_cpu_has(X86_FEATURE_XSAVES) &&
+ 			     guest_cpu_cap_has(vcpu, X86_FEATURE_XSAVE));
+ 
+@@ -4679,7 +4849,14 @@ static void svm_vcpu_after_set_cpuid(struct kvm_vcpu *vcpu)
+ 	 * SVM on Intel is bonkers and extremely unlikely to work).
+ 	 */
+ 	if (guest_cpuid_is_intel_compatible(vcpu))
+-		guest_cpu_cap_clear(vcpu, X86_FEATURE_V_VMSAVE_VMLOAD);
++		guest_cpu_cap_clear(vcpu->common, X86_FEATURE_V_VMSAVE_VMLOAD);
++
++	/*
++	 * Re-arm the descriptor-table intercepts; setting guest CPUID does
++	 * not change reg_intercept_control, but keep the controls in sync
++	 * the same way vmx_vcpu_after_set_cpuid() does.
++	 */
++	svm_update_hv_reg_intercepts(vcpu);
+ 
+ 	if (is_sev_guest(vcpu))
+ 		sev_vcpu_after_set_cpuid(svm);
+@@ -5267,6 +5444,42 @@ static void *svm_alloc_apic_backing_page(struct kvm_vcpu *vcpu)
+ 	return page_address(page);
+ }
+ 
++static struct kvm_plane *svm_alloc_plane(void)
++{
++	struct kvm_svm_plane *svm_plane = kzalloc(sizeof(*svm_plane), GFP_KERNEL_ACCOUNT);
++
++	if (svm_plane)
++		return &svm_plane->plane;
++
++	return NULL;
++}
++
++static void svm_free_plane(struct kvm_plane *plane)
++{
++	struct kvm_svm_plane *svm_plane = to_kvm_svm_plane(plane);
++
++	kfree(svm_plane);
++}
++
++static unsigned svm_max_planes(struct kvm *kvm)
++{
++#ifdef CONFIG_KVM_AMD_SEV
++	/*
++	 * Key SNP-ness off the immutable vm_type, not the mutable SEV
++	 * state: KVM_CHECK_EXTENSION(KVM_CAP_PLANES) reaches here with no
++	 * lock held, while __sev_guest_init() sets and rolls back
++	 * sev->active/es_active/SNP_ACTIVE under kvm->lock.  The VM type
++	 * is fixed at creation, so the lockless read neither races the
++	 * rollback nor lets the limit change under KVM_CREATE_PLANE's
++	 * pre-lock bound check.
++	 */
++	if (kvm->arch.vm_type == KVM_X86_SNP_VM)
++		return sev_snp_max_planes(kvm);
++#endif
++
++	return kvm_x86_default_max_planes(kvm);
++}
++
+ struct kvm_x86_ops svm_x86_ops __initdata = {
+ 	.name = KBUILD_MODNAME,
+ 
+@@ -5341,6 +5554,7 @@ struct kvm_x86_ops svm_x86_ops __initdata = {
+ 	.cancel_injection = svm_cancel_injection,
+ 	.interrupt_allowed = svm_interrupt_allowed,
+ 	.nmi_allowed = svm_nmi_allowed,
++	.mce_allowed = svm_mce_allowed,
+ 	.get_nmi_mask = svm_get_nmi_mask,
+ 	.set_nmi_mask = svm_set_nmi_mask,
+ 	.enable_nmi_window = svm_enable_nmi_window,
+@@ -5398,6 +5612,7 @@ struct kvm_x86_ops svm_x86_ops __initdata = {
+ 	.apic_init_signal_blocked = svm_apic_init_signal_blocked,
+ 
+ 	.recalc_intercepts = svm_recalc_intercepts,
++	.update_hv_reg_intercepts = svm_update_hv_reg_intercepts,
+ 	.complete_emulated_msr = svm_complete_emulated_msr,
+ 
+ 	.vcpu_deliver_sipi_vector = svm_vcpu_deliver_sipi_vector,
+@@ -5407,6 +5622,10 @@ struct kvm_x86_ops svm_x86_ops __initdata = {
+ 	.gmem_prepare = sev_gmem_prepare,
+ 	.gmem_invalidate = sev_gmem_invalidate,
+ 	.gmem_max_mapping_level = sev_gmem_max_mapping_level,
++
++	.alloc_plane = svm_alloc_plane,
++	.free_plane = svm_free_plane,
++	.max_planes = svm_max_planes,
+ };
+ 
+ /*
+diff --git a/arch/x86/kvm/svm/svm.h b/arch/x86/kvm/svm/svm.h
+index 5137416be593d748d8daca5881283e9c666755ce..24d34697fe65780a2ddc9ab58ca51c1a074988a4 100644
+--- a/arch/x86/kvm/svm/svm.h
++++ b/arch/x86/kvm/svm/svm.h
+@@ -55,6 +55,12 @@ extern int tsc_aux_uret_slot __ro_after_init;
+ 
+ extern struct kvm_x86_ops svm_x86_ops __initdata;
+ 
++enum inject_type {
++	INJECT_IRQ,
++	INJECT_NMI,
++	INJECT_MCE,
++};
++
+ /*
+  * Clean bits in VMCB.
+  * VMCB_ALL_CLEAN_MASK might also need to
+@@ -104,7 +110,6 @@ struct kvm_sev_info {
+ 	unsigned long pages_locked; /* Number of pages locked */
+ 	struct list_head regions_list;  /* List of registered regions */
+ 	u64 ap_jump_table;	/* SEV-ES AP Jump Table address */
+-	u64 vmsa_features;
+ 	u16 ghcb_version;	/* Highest guest GHCB protocol version allowed */
+ 	struct kvm *enc_context_owner; /* Owner of copied encryption context */
+ 	struct list_head mirror_vms; /* List of VMs mirroring */
+@@ -134,6 +139,15 @@ struct kvm_svm {
+ #endif
+ };
+ 
++struct kvm_sev_info_plane {
++	u64 vmsa_features;
++};
++
++struct kvm_svm_plane {
++	struct kvm_plane plane;
++	struct kvm_sev_info_plane sev_info_plane;
++};
++
+ struct kvm_vcpu;
+ 
+ struct kvm_vmcb_info {
+@@ -268,8 +282,11 @@ struct vcpu_sev_es_state {
+ 
+ 	struct mutex snp_vmsa_mutex; /* Used to handle concurrent updates of VMSA. */
+ 	gpa_t snp_vmsa_gpa;
++	bool snp_ap_runnable;
+ 	bool snp_ap_waiting_for_reset;
+ 	bool snp_has_guest_vmsa;
++
++	gpa_t hvdb_gpa;
+ };
+ 
+ struct vcpu_svm {
+@@ -299,6 +316,19 @@ struct vcpu_svm {
+ 
+ 	void *msrpm;
+ 
++	/*
++	 * V_TPR value written by sync_lapic_to_cr8() on the last entry.
++	 * sync_cr8_to_lapic() pushes V_TPR back into the APIC only when it
++	 * differs: V_TPR holds TPR[7:4] only, so an unconditional back-sync
++	 * would zero TPR[3:0] after every exit, losing the low nibble of an
++	 * APIC TASKPRI write.  A differing V_TPR implies a guest CR8 write,
++	 * but not the converse: a CR8 write of the same value is
++	 * indistinguishable from no write, so TPR[3:0] survives it where
++	 * the architectural write (and the intercepted path through
++	 * kvm_lapic_set_tpr()) would clear it.
++	 */
++	u8 v_tpr_entry;
++
+ 	ulong nmi_iret_rip;
+ 
+ 	struct svm_nested_state nested;
+@@ -386,6 +416,16 @@ static __always_inline struct kvm_svm *to_kvm_svm(struct kvm *kvm)
+ 	return container_of(kvm, struct kvm_svm, kvm);
+ }
+ 
++static __always_inline struct kvm_svm_plane *to_kvm_svm_plane(struct kvm_plane *plane)
++{
++	return container_of(plane, struct kvm_svm_plane, plane);
++}
++
++static __always_inline struct kvm_sev_info_plane *to_kvm_sev_info_plane(struct kvm_plane *plane)
++{
++	return &to_kvm_svm_plane(plane)->sev_info_plane;
++}
++
+ #ifdef CONFIG_KVM_AMD_SEV
+ static __always_inline struct kvm_sev_info *to_kvm_sev_info(struct kvm *kvm)
+ {
+@@ -405,7 +445,7 @@ static __always_inline bool ____sev_es_guest(struct kvm *kvm)
+ 
+ static __always_inline bool ____sev_snp_guest(struct kvm *kvm)
+ {
+-	struct kvm_sev_info *sev = to_kvm_sev_info(kvm);
++	struct kvm_sev_info_plane *sev = to_kvm_sev_info_plane(kvm->planes[0]);
+ 
+ 	return (sev->vmsa_features & SVM_SEV_FEAT_SNP_ACTIVE) &&
+ 	       !WARN_ON_ONCE(!____sev_es_guest(kvm));
+@@ -794,6 +834,7 @@ void svm_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4);
+ void disable_nmi_singlestep(struct vcpu_svm *svm);
+ bool svm_smi_blocked(struct kvm_vcpu *vcpu);
+ bool svm_nmi_blocked(struct kvm_vcpu *vcpu);
++bool svm_mce_blocked(struct kvm_vcpu *vcpu);
+ bool svm_interrupt_blocked(struct kvm_vcpu *vcpu);
+ void svm_set_gif(struct vcpu_svm *svm, bool value);
+ int svm_invoke_exit_handler(struct kvm_vcpu *vcpu, u64 exit_code);
+@@ -897,7 +938,8 @@ extern struct kvm_x86_nested_ops svm_nested_ops;
+ 	BIT(APICV_INHIBIT_REASON_APIC_ID_MODIFIED) |	\
+ 	BIT(APICV_INHIBIT_REASON_APIC_BASE_MODIFIED) |	\
+ 	BIT(APICV_INHIBIT_REASON_LOGICAL_ID_ALIASED) |	\
+-	BIT(APICV_INHIBIT_REASON_PHYSICAL_ID_TOO_BIG)	\
++	BIT(APICV_INHIBIT_REASON_PHYSICAL_ID_TOO_BIG) |	\
++	BIT(APICV_INHIBIT_REASON_PLANES)		\
+ )
+ 
+ bool __init avic_hardware_setup(void);
+@@ -969,6 +1011,18 @@ void sev_gmem_invalidate(kvm_pfn_t start, kvm_pfn_t end);
+ int sev_gmem_max_mapping_level(struct kvm *kvm, kvm_pfn_t pfn, bool is_private);
+ struct vmcb_save_area *sev_decrypt_vmsa(struct kvm_vcpu *vcpu);
+ void sev_free_decrypted_vmsa(struct kvm_vcpu *vcpu, struct vmcb_save_area *vmsa);
++bool sev_snp_queue_exception(struct kvm_vcpu *vcpu);
++bool sev_snp_inject(enum inject_type type, struct kvm_vcpu *vcpu);
++void sev_snp_cancel_injection(struct kvm_vcpu *vcpu);
++bool sev_snp_blocked(enum inject_type type, struct kvm_vcpu *vcpu);
++static inline bool sev_snp_is_rinj_active(struct kvm_vcpu *vcpu)
++{
++	struct kvm_sev_info_plane *sev = &to_kvm_svm_plane(vcpu->plane)->sev_info_plane;
++
++	return is_sev_snp_guest(vcpu) &&
++		(sev->vmsa_features & SVM_SEV_FEAT_RESTRICTED_INJECTION);
++};
++int sev_snp_max_planes(struct kvm *kvm);
+ #else
+ static inline struct page *snp_safe_alloc_page_node(int node, gfp_t gfp)
+ {
+@@ -1006,6 +1060,12 @@ static inline struct vmcb_save_area *sev_decrypt_vmsa(struct kvm_vcpu *vcpu)
+ 	return NULL;
+ }
+ static inline void sev_free_decrypted_vmsa(struct kvm_vcpu *vcpu, struct vmcb_save_area *vmsa) {}
++
++static inline bool sev_snp_queue_exception(struct kvm_vcpu *vcpu) { return false; }
++static inline bool sev_snp_inject(enum inject_type type, struct kvm_vcpu *vcpu) { return false; }
++static inline void sev_snp_cancel_injection(struct kvm_vcpu *vcpu) {}
++static inline bool sev_snp_blocked(enum inject_type type, struct kvm_vcpu *vcpu) { return false; }
++static inline bool sev_snp_is_rinj_active(struct kvm_vcpu *vcpu) { return false; }
+ #endif
+ 
+ /* vmenter.S */

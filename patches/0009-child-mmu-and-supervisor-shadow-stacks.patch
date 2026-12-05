@@ -1,0 +1,458 @@
+diff --git a/arch/x86/include/asm/vmx.h b/arch/x86/include/asm/vmx.h
+index 37080382df54865d352415266e8c5a8330236c3c..99d4fc8008e85ffc22fabbdbc3b5ac30b7a53883 100644
+--- a/arch/x86/include/asm/vmx.h
++++ b/arch/x86/include/asm/vmx.h
+@@ -535,6 +535,9 @@ enum vmcs_field {
+ #define VMX_EPT_1GB_PAGE_BIT			(1ull << 17)
+ #define VMX_EPT_INVEPT_BIT			(1ull << 20)
+ #define VMX_EPT_AD_BIT				    (1ull << 21)
++#define VMX_EPT_ADVANCED_VMEXIT_INFO_BIT	(1ull << 22)
++/* EPTP bit 7 and EPT entry bit 60 (supervisor shadow-stack control). */
++#define VMX_EPT_SSS_CONTROL_BIT			(1ull << 23)
+ #define VMX_EPT_EXTENT_CONTEXT_BIT		(1ull << 25)
+ #define VMX_EPT_EXTENT_GLOBAL_BIT		(1ull << 26)
+ 
+@@ -549,6 +552,8 @@ enum vmcs_field {
+ #define VMX_EPTP_PWL_4				0x18ull
+ #define VMX_EPTP_PWL_5				0x20ull
+ #define VMX_EPTP_AD_ENABLE_BIT			(1ull << 6)
++/* Enforce access rights for supervisor shadow-stack pages (EPT bit 60). */
++#define VMX_EPTP_SSS_ENABLE_BIT			(1ull << 7)
+ /* The EPTP memtype is encoded in bits 2:0, i.e. doesn't need to be shifted. */
+ #define VMX_EPTP_MT_MASK			0x7ull
+ #define VMX_EPTP_MT_WB				X86_MEMTYPE_WB
+@@ -564,6 +569,14 @@ enum vmcs_field {
+ 						 VMX_EPT_WRITABLE_MASK |       \
+ 						 VMX_EPT_EXECUTABLE_MASK)
+ #define VMX_EPT_MT_MASK				(7ull << VMX_EPT_MT_EPTE_SHIFT)
++#define VMX_EPT_USER_EXECUTABLE_MASK		(1ull << 10)
++/*
++ * Supervisor shadow stack (SSS): with VMX_EPTP_SSS_ENABLE_BIT, a supervisor
++ * shadow-stack access to a page whose leaf entry has this bit is allowed
++ * without the write permission (all non-leaf entries must still be W).
++ * Ordinary data writes still need W.
++ */
++#define VMX_EPT_SSS_MASK			(1ull << 60)
+ 
+ static inline u8 vmx_eptp_page_walk_level(u64 eptp)
+ {
+@@ -614,6 +627,11 @@ enum vm_entry_failure_code {
+ 					 EPT_VIOLATION_PROT_EXEC)
+ #define EPT_VIOLATION_GVA_IS_VALID	BIT(7)
+ #define EPT_VIOLATION_GVA_TRANSLATED	BIT(8)
++#define EPT_VIOLATION_GVA_USER		BIT(9)
++#define EPT_VIOLATION_GVA_WRITABLE	BIT(10)
++#define EPT_VIOLATION_GVA_NX		BIT(11)
++#define EPT_VIOLATION_SHADOW_STACK	BIT(13)	/* access was a shadow-stack access */
++#define EPT_VIOLATION_SSS		BIT(14)	/* EPT leaf bit 60 (EPTP bit 7 set) */
+ 
+ #define EPT_VIOLATION_RWX_TO_PROT(__epte) (((__epte) & VMX_EPT_RWX_MASK) << 3)
+ 
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+index e381111efe54023fd73e210da4e0b94b552aa67a..15459ed62fe23cf2cb433ca7eb631d72144b774f 100644
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -121,7 +121,12 @@ bool kvm_hv_vtl_entry_blocked(struct kvm_vcpu *target);
+ void kvm_hv_irq_routing_update(struct kvm *kvm);
+ int kvm_hv_synic_set_irq(struct kvm_kernel_irq_routing_entry *e, struct kvm *kvm,
+ 			 int irq_source_id, int level, bool line_status);
++/* agent-io5 (hv_child.c, in-kernel child -> root events) */
++struct kvm_vcpu *kvm_hv_vcpu_by_vpidx(struct kvm *kvm, u32 vpidx);
++bool kvm_hv_synic_sint_ready(struct kvm_vcpu *vcpu, u32 sint);
++int kvm_hv_synic_raise(struct kvm_vcpu *vcpu, u32 sint);
+ void kvm_hv_synic_send_eoi(struct kvm_vcpu *vcpu, int vector);
++void kvm_hv_synic_eoi_exit_vectors(struct kvm_vcpu *vcpu, unsigned long *bitmap);
+ int kvm_hv_activate_synic(struct kvm_vcpu *vcpu, bool dont_zero_synic_pages);
+ 
+ static inline bool kvm_hv_synic_has_vector(struct kvm_vcpu *vcpu, int vector)
+diff --git a/arch/x86/kvm/irq.c b/arch/x86/kvm/irq.c
+index 3bf2ecfd9cb4ce1cfa603292c7d5ad8fa0db23b8..c95a69f79b29edc03b8e256eeb5e62001bd293da 100644
+--- a/arch/x86/kvm/irq.c
++++ b/arch/x86/kvm/irq.c
+@@ -455,7 +455,12 @@ static int kvm_pi_update_irte(struct kvm_kernel_irqfd *irqfd,
+ 		 * if they have a single CPU as the destination, e.g. only if
+ 		 * the guest has affined the interrupt to a single vCPU.
+ 		 */
+-		if (!kvm_intr_is_single_vcpu(kvm->planes[0], &irq, &vcpu) ||
++		/*
++		 * Only plane-0 MSIs can be posted: the IRTE would otherwise
++		 * target plane 0's PID with another plane's vector.
++		 */
++		if (entry->msi.plane_level ||
++		    !kvm_intr_is_single_vcpu(kvm->planes[0], &irq, &vcpu) ||
+ 		    !kvm_irq_is_postable(&irq))
+ 			vcpu = NULL;
+ 	}
+diff --git a/arch/x86/kvm/lapic.c b/arch/x86/kvm/lapic.c
+index 03894f3029852562ff25fa3310015827a1860719..bc1208ebf2ba97759fcf4589d2012e87b5af298a 100644
+--- a/arch/x86/kvm/lapic.c
++++ b/arch/x86/kvm/lapic.c
+@@ -479,6 +479,14 @@ retry:
+ 		kvm_recalculate_logical_map(new, vcpu);
+ 	}
+ out:
++	/*
++	 * vsm_plane0_apicv: only plane 0 runs with APICv; a higher plane's
++	 * map (VTL1 APICs come and go as VPs enable the VTL) must neither
++	 * set nor clear plane 0's VM-wide map inhibits.
++	 */
++	if (plane->level && kvm->arch.vsm_plane0_apicv)
++		goto publish;
++
+ 	/*
+ 	 * The optimized map is effectively KVM's internal version of APICv,
+ 	 * and all unwanted aliasing that results in disabling the optimized
+@@ -499,6 +507,7 @@ out:
+ 	else
+ 		kvm_clear_apicv_inhibit(kvm, APICV_INHIBIT_REASON_APIC_ID_MODIFIED);
+ 
++publish:
+ 	old = rcu_dereference_protected(plane->arch.apic_map,
+ 			lockdep_is_held(&plane->arch.apic_map_lock));
+ 	rcu_assign_pointer(plane->arch.apic_map, new);
+@@ -1663,6 +1672,15 @@ void kvm_apic_set_eoi_accelerated(struct kvm_vcpu *vcpu, int vector)
+ 
+ 	trace_kvm_eoi(apic, vector);
+ 
++	/*
++	 * hv_synic_lazy_eoi: the vector only exits on EOI because KVM has
++	 * SynIC work on it (see kvm_hv_synic_eoi_exit_vectors()); do that
++	 * work, as apic_set_eoi() does for a software EOI.
++	 */
++	if (vcpu->kvm->arch.hv_synic_lazy_eoi &&
++	    kvm_hv_synic_has_vector(vcpu, vector))
++		kvm_hv_synic_send_eoi(vcpu, vector);
++
+ 	kvm_ioapic_send_eoi(apic, vector);
+ 	kvm_make_request(KVM_REQ_EVENT, apic->vcpu);
+ }
+@@ -2850,7 +2868,8 @@ static void __kvm_apic_set_base(struct kvm_vcpu *vcpu, u64 value)
+ 			     MSR_IA32_APICBASE_BASE;
+ 
+ 	if ((value & MSR_IA32_APICBASE_ENABLE) &&
+-	     apic->base_address != APIC_DEFAULT_PHYS_BASE) {
++	     apic->base_address != APIC_DEFAULT_PHYS_BASE &&
++	     !(vcpu->plane_level && vcpu->kvm->arch.vsm_plane0_apicv)) {
+ 		kvm_set_apicv_inhibit(apic->vcpu->kvm,
+ 				      APICV_INHIBIT_REASON_APIC_BASE_MODIFIED);
+ 	}
+diff --git a/arch/x86/kvm/mmu.h b/arch/x86/kvm/mmu.h
+index 315e5916bd64a5f87986c24c96a91f99fd1c0884..d74e331d8d17082d9393a06d20179c2f5adab1bd 100644
+--- a/arch/x86/kvm/mmu.h
++++ b/arch/x86/kvm/mmu.h
+@@ -60,6 +60,16 @@ extern bool __read_mostly enable_mmio_caching;
+ #define ACC_USER_EXEC_MASK BIT(4)
+ #define ACC_HOST_ALL     (ACC_ALL | ACC_USER_EXEC_MASK)
+ 
++/*
++ * Supervisor shadow-stack permission (EPT bit 60 with EPT supervisor
++ * shadow-stack control).  A grant that only gfn protections carry
++ * (KVM_MEMORY_ATTRIBUTE_SSS): never in ACC_HOST_ALL, a role or a guest PTE.
++ * It lets supervisor shadow-stack accesses through a page whose ordinary
++ * writes are denied; without the control the bit is ignored
++ * (shadow_sss_mask == 0).
++ */
++#define ACC_SSS_MASK     BIT(5)
++
+ #define PT64_ROOT_5LEVEL 5
+ #define PT64_ROOT_4LEVEL 4
+ #define PT32_ROOT_LEVEL 2
+@@ -109,7 +119,8 @@ u8 kvm_mmu_get_max_tdp_level(void);
+ void kvm_mmu_set_mmio_spte_mask(u64 mmio_value, u64 mmio_mask, u64 access_mask);
+ void kvm_mmu_set_mmio_spte_value(struct kvm *kvm, u64 mmio_value);
+ void kvm_mmu_set_me_spte_mask(u64 me_value, u64 me_mask);
+-void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only, bool has_mbec);
++void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only, bool has_mbec,
++			   bool has_sss);
+ 
+ void kvm_init_mmu(struct kvm_vcpu *vcpu);
+ void kvm_init_shadow_npt_mmu(struct kvm_vcpu *vcpu, unsigned long cr0,
+@@ -265,6 +276,9 @@ static inline u8 permission_fault(struct kvm_vcpu *vcpu, struct kvm_mmu *mmu,
+ 
+ int kvm_mmu_post_init_vm(struct kvm *kvm);
+ void kvm_mmu_pre_destroy_vm(struct kvm *kvm);
++unsigned long kvm_mmu_hv_gfn_age(struct kvm *kvm, gfn_t start, u32 npages,
++				 const unsigned long *mask,
++				 unsigned long *young, bool clear);
+ 
+ static inline bool kvm_shadow_root_allocated(struct kvm *kvm)
+ {
+diff --git a/arch/x86/kvm/mmu/mmu_internal.h b/arch/x86/kvm/mmu/mmu_internal.h
+index c1f0db44cc48b9d34af80f3b6bc00be7b48ac571..2f3caa833b1beecb9ab93f556e4b237d49211832 100644
+--- a/arch/x86/kvm/mmu/mmu_internal.h
++++ b/arch/x86/kvm/mmu/mmu_internal.h
+@@ -237,6 +237,8 @@ struct kvm_page_fault {
+ 	const bool user;
+ 	/* MBEC: a fetch from a user-mode linear address (EPT XU applies). */
+ 	const bool mbec_user;
++	/* A supervisor shadow-stack access (EPT bit 60 applies); implies write. */
++	const bool sss;
+ 
+ 	/* Derived from mmu and global state.  */
+ 	const bool is_tdp;
+@@ -314,8 +316,15 @@ static inline bool __permission_fault(struct kvm_mmu *mmu, unsigned access,
+ 	if (fault->exec)
+ 		return !(access & (fault->mbec_user ? ACC_USER_EXEC_MASK :
+ 						      ACC_EXEC_MASK));
++	/*
++	 * A supervisor shadow-stack access is a write for EPT, but a gfn
++	 * granted ACC_SSS_MASK (readable, KVM_MEMORY_ATTRIBUTE_SSS) takes it
++	 * without the write permission; ordinary writes still need it.
++	 */
+ 	if (fault->write)
+-		return !(access & ACC_WRITE_MASK);
++		return !(access & ACC_WRITE_MASK) &&
++		       !(fault->sss && (access & ACC_SSS_MASK) &&
++			 (access & ACC_READ_MASK));
+ 	return !(access & ACC_READ_MASK);
+ }
+ 
+@@ -378,6 +387,8 @@ static inline int kvm_mmu_do_page_fault(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
+ 		.user = err & PFERR_USER_MASK,
+ 		.mbec_user = (err & (PFERR_FETCH_MASK | PFERR_MBEC_USER_MASK)) ==
+ 			     (PFERR_FETCH_MASK | PFERR_MBEC_USER_MASK),
++		.sss = (err & (PFERR_WRITE_MASK | PFERR_EPT_SSS_MASK)) ==
++		       (PFERR_WRITE_MASK | PFERR_EPT_SSS_MASK),
+ 		.prefetch = prefetch,
+ 		.is_tdp = likely(vcpu->arch.mmu->page_fault == kvm_tdp_page_fault),
+ 		.nx_huge_page_workaround_enabled =
+diff --git a/arch/x86/kvm/mmu/spte.c b/arch/x86/kvm/mmu/spte.c
+index 972b24a5b4e926e21c26bac63f2f0d461b6f2cc5..6d9496d128564ced9031edd9b0b6327102b5684f 100644
+--- a/arch/x86/kvm/mmu/spte.c
++++ b/arch/x86/kvm/mmu/spte.c
+@@ -33,6 +33,10 @@ u64 __read_mostly shadow_x_mask; /* mutual exclusive with nx_mask */
+ u64 __read_mostly shadow_xu_mask;
+ /* Read by kvm_arch_has_split_exec_attributes(); kvm.ko-wide like shadow_*. */
+ bool __read_mostly kvm_mbec_enabled;
++/* EPT bit 60 with EPT supervisor shadow-stack control, else 0. */
++u64 __read_mostly shadow_sss_mask;
++/* Read by kvm_arch_has_sss_attribute(). */
++bool __read_mostly kvm_sss_enabled;
+ u64 __read_mostly shadow_user_mask;
+ u64 __read_mostly shadow_accessed_mask;
+ u64 __read_mostly shadow_dirty_mask;
+@@ -225,6 +229,14 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
+ 	    (host_access & ACC_USER_EXEC_MASK))
+ 		spte |= shadow_xu_mask;
+ 
++	/*
++	 * Supervisor shadow stack: only a grant from the gfn's protections
++	 * (ACC_SSS_MASK is never in ACC_HOST_ALL).  Meaningful only while
++	 * the SPTE is not writable; harmless otherwise.
++	 */
++	if (host_access & ACC_SSS_MASK)
++		spte |= shadow_sss_mask;
++
+ 	pte_access &= host_access;
+ 
+ 	/*
+@@ -515,7 +527,8 @@ void kvm_mmu_set_me_spte_mask(u64 me_value, u64 me_mask)
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_mmu_set_me_spte_mask);
+ 
+-void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only, bool has_mbec)
++void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only, bool has_mbec,
++			   bool has_sss)
+ {
+ 	kvm_ad_enabled		= has_ad_bits;
+ 
+@@ -533,6 +546,12 @@ void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only, bool has_mbec)
+ 	 */
+ 	shadow_xu_mask		= has_mbec ? VMX_EPT_USER_EXECUTABLE_MASK : 0ull;
+ 	WRITE_ONCE(kvm_mbec_enabled, has_mbec);
++	/*
++	 * Bit 60 only matters with EPTP bit 7 (vendor code sets both); SPTEs
++	 * carry it only for gfns with KVM_MEMORY_ATTRIBUTE_SSS.
++	 */
++	shadow_sss_mask		= has_sss ? VMX_EPT_SSS_MASK : 0ull;
++	WRITE_ONCE(kvm_sss_enabled, has_sss);
+ 	/* VMX_EPT_SUPPRESS_VE_BIT is needed for W or X violation. */
+ 	shadow_present_mask	=
+ 		(has_exec_only ? 0ull : VMX_EPT_READABLE_MASK) | VMX_EPT_SUPPRESS_VE_BIT;
+@@ -588,6 +607,8 @@ void kvm_mmu_reset_all_pte_masks(void)
+ 	shadow_x_mask		= 0;
+ 	shadow_xu_mask		= 0;
+ 	WRITE_ONCE(kvm_mbec_enabled, false);
++	shadow_sss_mask		= 0;
++	WRITE_ONCE(kvm_sss_enabled, false);
+ 	shadow_present_mask	= PT_PRESENT_MASK;
+ 
+ 	shadow_acc_track_mask	= 0;
+diff --git a/arch/x86/kvm/mmu/spte.h b/arch/x86/kvm/mmu/spte.h
+index 00290e9f063d06a86c4cb4f5fc1700797d0890e5..f8885decedbe6a391e73378c0e96f4e2db38287f 100644
+--- a/arch/x86/kvm/mmu/spte.h
++++ b/arch/x86/kvm/mmu/spte.h
+@@ -185,6 +185,9 @@ extern u64 __read_mostly shadow_x_mask; /* mutual exclusive with nx_mask */
+  */
+ extern u64 __read_mostly shadow_xu_mask;
+ extern bool kvm_mbec_enabled;
++/* EPT bit 60 (supervisor shadow stack) when the control is in use, else 0. */
++extern u64 __read_mostly shadow_sss_mask;
++extern bool kvm_sss_enabled;
+ extern u64 __read_mostly shadow_user_mask;
+ extern u64 __read_mostly shadow_accessed_mask;
+ extern u64 __read_mostly shadow_dirty_mask;
+@@ -511,8 +514,14 @@ static inline bool is_access_allowed(struct kvm_page_fault *fault, u64 spte)
+ 		return fault->mbec_user ? !!(spte & shadow_xu_mask) :
+ 					  is_executable_pte(spte);
+ 
++	/*
++	 * A supervisor shadow-stack access passes a non-writable SPTE with
++	 * EPT bit 60 (hardware requires R too, which a present SPTE built
++	 * from readable protections has).
++	 */
+ 	if (fault->write)
+-		return is_writable_pte(spte);
++		return is_writable_pte(spte) ||
++		       (fault->sss && (spte & shadow_sss_mask));
+ 
+ 	/* Fault was on Read access */
+ 	return spte & PT_PRESENT_MASK;
+diff --git a/arch/x86/kvm/mmu/tdp_mmu.c b/arch/x86/kvm/mmu/tdp_mmu.c
+index d5d0b2bc547c57e0af37d8366200eccab332332b..81886a5387abb30dfb424a0de8779c6c72b3a2b5 100644
+--- a/arch/x86/kvm/mmu/tdp_mmu.c
++++ b/arch/x86/kvm/mmu/tdp_mmu.c
+@@ -1441,6 +1441,53 @@ bool kvm_tdp_mmu_test_age_gfn(struct kvm *kvm, struct kvm_gfn_range *range)
+ 	return __kvm_tdp_mmu_age_gfn_range(kvm, range, true);
+ }
+ 
++/*
++ * KVM_HV_GFN_AGE: set bit (gfn - start) in @young for every gfn in
++ * [start, end) that a young leaf SPTE maps.  With @clear, age the leaves
++ * that lie entirely inside [start, end) and, with @mask, whose gfns are all
++ * set in @mask; a huge leaf only partly covered stays young (reporting a
++ * page accessed only delays its trim, clearing it would hide accesses to
++ * the gfns nobody asked about).  Lockless like the MMU-notifier aging
++ * above: RCU walk of the valid roots, atomic A-bit clear / access-track
++ * cmpxchg.  Returns the number of leaves aged.
++ */
++unsigned long kvm_tdp_mmu_age_gfn_bitmap(struct kvm *kvm, int as_id,
++					 gfn_t start, gfn_t end,
++					 const unsigned long *mask,
++					 unsigned long *young, bool clear)
++{
++	enum kvm_tdp_mmu_root_types types;
++	struct kvm_mmu_page *root;
++	struct tdp_iter iter;
++	unsigned long aged = 0;
++
++	types = kvm_gfn_range_filter_to_root_types(kvm, KVM_FILTER_SHARED);
++
++	guard(rcu)();
++	for_each_tdp_mmu_root_rcu(kvm, root, as_id, types) {
++		tdp_root_for_each_leaf_pte(iter, kvm, root, start, end) {
++			gfn_t base = iter.gfn;
++			gfn_t last = base + KVM_PAGES_PER_HPAGE(iter.level);
++			gfn_t lo = max(base, start), hi = min(last, end);
++
++			if (!is_accessed_spte(iter.old_spte))
++				continue;
++
++			bitmap_set(young, lo - start, hi - lo);
++			if (!clear || lo != base || hi != last)
++				continue;
++			if (mask && find_next_zero_bit(mask, hi - start,
++						       lo - start) < hi - start)
++				continue;
++
++			kvm_tdp_mmu_age_spte(kvm, &iter);
++			aged++;
++		}
++	}
++
++	return aged;
++}
++
+ /*
+  * Remove write access from all SPTEs at or above min_level that map GFNs
+  * [start, end). Returns true if an SPTE has been changed and the TLBs need to
+diff --git a/arch/x86/kvm/mmu/tdp_mmu.h b/arch/x86/kvm/mmu/tdp_mmu.h
+index bd62977c9199e4fcdca2ad5d6020cb8c5cb51672..f29e943affc2869b4c4e3122d590175c357572ee 100644
+--- a/arch/x86/kvm/mmu/tdp_mmu.h
++++ b/arch/x86/kvm/mmu/tdp_mmu.h
+@@ -77,6 +77,10 @@ bool kvm_tdp_mmu_unmap_gfn_range(struct kvm *kvm, struct kvm_gfn_range *range,
+ 				 bool flush);
+ bool kvm_tdp_mmu_age_gfn_range(struct kvm *kvm, struct kvm_gfn_range *range);
+ bool kvm_tdp_mmu_test_age_gfn(struct kvm *kvm, struct kvm_gfn_range *range);
++unsigned long kvm_tdp_mmu_age_gfn_bitmap(struct kvm *kvm, int as_id,
++					 gfn_t start, gfn_t end,
++					 const unsigned long *mask,
++					 unsigned long *young, bool clear);
+ 
+ bool kvm_tdp_mmu_wrprot_slot(struct kvm *kvm,
+ 			     const struct kvm_memory_slot *slot, int min_level);
+diff --git a/arch/x86/kvm/vmx/capabilities.h b/arch/x86/kvm/vmx/capabilities.h
+index b62704de182f274c3c6b003dd8eafcc18e465f80..baee7a1bcf3c6bb6e0635de55aacb35da218fd5d 100644
+--- a/arch/x86/kvm/vmx/capabilities.h
++++ b/arch/x86/kvm/vmx/capabilities.h
+@@ -17,6 +17,7 @@ extern bool __read_mostly enable_ept_ad_bits;
+ extern bool __read_mostly enable_cet;
+ extern bool __read_mostly enable_pml;
+ extern bool __read_mostly enable_mbec;
++extern bool __read_mostly enable_sss;
+ extern int __read_mostly pt_mode;
+ 
+ #define PT_MODE_SYSTEM		0
+@@ -425,4 +426,10 @@ static inline bool cpu_has_vmx_ept_advanced_exit_info(void)
+ 	return vmx_capability.ept & VMX_EPT_ADVANCED_VMEXIT_INFO_BIT;
+ }
+ 
++/* EPTP bit 7 / EPT bit 60: supervisor shadow-stack control (CET). */
++static inline bool cpu_has_vmx_ept_sss(void)
++{
++	return vmx_capability.ept & VMX_EPT_SSS_CONTROL_BIT;
++}
++
+ #endif /* __KVM_X86_VMX_CAPS_H */
+diff --git a/arch/x86/kvm/vmx/common.h b/arch/x86/kvm/vmx/common.h
+index 472743c784788a559be5fabc33bbe69a2d54d5d6..e7ff8e915130a8b1f97e2c8ac01b3bb1768a49c5 100644
+--- a/arch/x86/kvm/vmx/common.h
++++ b/arch/x86/kvm/vmx/common.h
+@@ -82,6 +82,8 @@ static inline bool vt_is_tdx_private_gpa(struct kvm *kvm, gpa_t gpa)
+ 
+ bool vmx_mbec_fetch_is_user(struct kvm_vcpu *vcpu,
+ 			    unsigned long exit_qualification);
++bool vmx_ept_sss_access(struct kvm_vcpu *vcpu,
++			unsigned long exit_qualification);
+ 
+ static inline int __vmx_handle_ept_violation(struct kvm_vcpu *vcpu, gpa_t gpa,
+ 					     unsigned long exit_qualification)
+@@ -111,6 +113,18 @@ static inline int __vmx_handle_ept_violation(struct kvm_vcpu *vcpu, gpa_t gpa,
+ 	    vmx_mbec_fetch_is_user(vcpu, exit_qualification))
+ 		error_code |= PFERR_MBEC_USER_MASK;
+ 
++	/*
++	 * A shadow-stack access needs W (or, supervisor, EPT bit 60) even
++	 * when it reads: report it as a write, and say whether bit 60 can
++	 * satisfy it.
++	 */
++	if (exit_qualification & EPT_VIOLATION_SHADOW_STACK) {
++		error_code |= PFERR_WRITE_MASK;
++		if (!is_td_vcpu(vcpu) &&
++		    vmx_ept_sss_access(vcpu, exit_qualification))
++			error_code |= PFERR_EPT_SSS_MASK;
++	}
++
+ 	if (exit_qualification & EPT_VIOLATION_GVA_IS_VALID)
+ 		error_code |= (exit_qualification & EPT_VIOLATION_GVA_TRANSLATED) ?
+ 			      PFERR_GUEST_FINAL_MASK : PFERR_GUEST_PAGE_MASK;
+@@ -152,7 +166,18 @@ static inline void kvm_vcpu_trigger_posted_interrupt(struct kvm_vcpu *vcpu,
+ 		 * notification event also results in a benign, spurious event.
+ 		 */
+ 
+-		if (vcpu != kvm_get_running_vcpu())
++		/*
++		 * Plane twins share the mode: IN_GUEST_MODE may belong to a
++		 * sibling (VTL1 running while a VTL0 interrupt is posted).
++		 * Its VMCS does not process this PID, and a lower VTL's
++		 * interrupt must not disturb a higher VTL anyway; the PIR is
++		 * synced when this twin next enters.  Ordering: PID.ON was
++		 * set with a full barrier before current_vcpu is read here,
++		 * and a twin switching in publishes current_vcpu before its
++		 * vcpu_enter_guest() barrier and PIR sync.
++		 */
++		if (vcpu != kvm_get_running_vcpu() &&
++		    READ_ONCE(vcpu->common->current_vcpu) == vcpu)
+ 			__apic_send_IPI_mask(get_cpu_mask(vcpu->cpu), pi_vec);
+ 		return;
+ 	}

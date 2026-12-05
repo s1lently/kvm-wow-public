@@ -1,0 +1,1709 @@
+diff --git a/arch/x86/kvm/hv_child.c b/arch/x86/kvm/hv_child.c
+index ff7a1acfd2d3438aaf02b57357a7254ebe14887e..f4fe9c1d3541853b855f0972773bacc5840edce7 100644
+--- a/arch/x86/kvm/hv_child.c
++++ b/arch/x86/kvm/hv_child.c
+@@ -104,6 +104,9 @@ struct kvm_hv_child {
+ 	/* agent-fault4 (0036k): KVM_HV_CHILD_ICPT; writers hold cfg_lock */
+ 	struct kvm_hv_icpt_cfg __rcu *icpt;
+ 	atomic64_t icpt_stat[KVM_HV_ICPT_NR_STATS];
++	/* agent-cvsm (0050k): KVM_HV_CHILD_VSM; writers hold cfg_lock */
++	u32 vsm_flags;
++	atomic64_t vsm_stat[KVM_HV_CHILD_VSM_NR_STATS];
+ };
+ 
+ /* 0036k: the VMM's buffers for in-kernel GPA_INTERCEPTs (KVM_HV_CHILD_ICPT) */
+@@ -159,6 +162,19 @@ static inline struct kvm_hv_child *to_hv_child(struct kvm *kvm)
+ 	return READ_ONCE(to_kvm_hv(kvm)->hv_child);
+ }
+ 
++/*
++ * 0050k: statistics of a child partition with VTL planes (KVM_CAP_PLANES
++ * >= 2 on the child VM; kvm_arch_planes_are_vtls()).  Its plane memory
++ * attributes are VTL protections.
++ */
++void kvm_hv_child_vsm_stat(struct kvm *kvm, int i)
++{
++	struct kvm_hv_child *c = to_hv_child(kvm);
++
++	if (c)
++		atomic64_inc(&c->vsm_stat[i]);
++}
++
+ /* ---- root memory that may back a child ------------------------------------ */
+ 
+ static bool hv_root_in_ram(struct kvm_hv_root_cfg *cfg, gfn_t gfn)
+@@ -686,10 +702,11 @@ void kvm_hv_indirect_unlock(struct kvm_hv_indirect *x)
+  * accesses here.  Returns the overlay's user address, or 0.
+  */
+ static unsigned long hv_child_overlay(const struct kvm_memory_slot *slot,
+-				      gfn_t gfn)
++				      struct kvm_plane *plane, gfn_t gfn)
+ {
+ 	struct kvm_hv_child *c = slot->arch.hv_child;
+-	struct kvm_plane *p = c ? c->kvm->planes[0] : NULL;
++	/* 0050k: the accessing plane's overlays (VTL1 SynIC pages etc.) */
++	struct kvm_plane *p = !c ? NULL : plane ? plane : c->kvm->planes[0];
+ 
+ 	if (!p || !READ_ONCE(p->nr_overlays))
+ 		return 0;
+@@ -699,7 +716,7 @@ static unsigned long hv_child_overlay(const struct kvm_memory_slot *slot,
+ unsigned long kvm_arch_hv_indirect_hva(const struct kvm_memory_slot *slot,
+ 				       gfn_t gfn, bool write)
+ {
+-	unsigned long hva = hv_child_overlay(slot, gfn);
++	unsigned long hva = hv_child_overlay(slot, NULL, gfn);
+ 	struct kvm_hv_indirect x;
+ 
+ 	if (hva)
+@@ -724,13 +741,15 @@ unsigned long kvm_arch_hv_indirect_hva(const struct kvm_memory_slot *slot,
+  * page is not marked in the root's dirty log: no dirty logging with
+  * children.
+  */
+-static int hv_indirect_copy(const struct kvm_memory_slot *slot, gfn_t gfn,
++static int hv_indirect_copy(const struct kvm_memory_slot *slot,
++			    struct kvm_plane *plane, gfn_t gfn,
+ 			    void *data, int offset, int len, bool write,
+-			    bool atomic)
++			    bool atomic, unsigned long deny)
+ {
+-	unsigned long hva = hv_child_overlay(slot, gfn);
++	unsigned long hva = hv_child_overlay(slot, plane, gfn);
++	struct kvm_hv_child *c = slot->arch.hv_child;
+ 	struct kvm_hv_indirect x;
+-	int r = -EFAULT, fidx;
++	int r = -EFAULT, fidx, cfidx = -1;
+ 
+ 	if (hva) {
+ 		/* A VMM page private to the child: no root permissions. */
+@@ -748,9 +767,26 @@ static int hv_indirect_copy(const struct kvm_memory_slot *slot, gfn_t gfn,
+ 		return r ? -EFAULT : 0;
+ 	}
+ 
++	/*
++	 * 0050k: in a child with VTL planes the accessing plane's memory
++	 * attributes are its VTL protections, checked (inside the child's
++	 * attribute fence) as for ordinary memslots.  The parent's view (the
++	 * GPA map and the root's own protections) is checked below.
++	 */
++	if (c && plane && kvm_hv_vsm_active(c->kvm)) {
++		cfidx = kvm_attr_fence_enter(c->kvm);
++		if (kvm_plane_get_memory_attributes(plane, gfn) & deny) {
++			kvm_attr_fence_exit(c->kvm, cfidx);
++			return -EFAULT;
++		}
++	}
++
+ 	if (kvm_hv_indirect_resolve(slot, gfn, write, &x) !=
+-	    KVM_HV_INDIRECT_MAPPED)
++	    KVM_HV_INDIRECT_MAPPED) {
++		if (cfidx >= 0)
++			kvm_attr_fence_exit(c->kvm, cfidx);
+ 		return -EFAULT;
++	}
+ 
+ 	fidx = kvm_attr_fence_enter(x.root);
+ 	/* Re-check inside the fence: a protection racing the resolve wins. */
+@@ -772,20 +808,26 @@ static int hv_indirect_copy(const struct kvm_memory_slot *slot, gfn_t gfn,
+ 	}
+ 	kvm_attr_fence_exit(x.root, fidx);
+ 	kvm_hv_indirect_unlock(&x);
++	if (cfidx >= 0)
++		kvm_attr_fence_exit(c->kvm, cfidx);
+ 	return r;
+ }
+ 
+-int kvm_arch_hv_indirect_read(const struct kvm_memory_slot *slot, gfn_t gfn,
+-			      void *data, int offset, int len, bool atomic)
++int kvm_arch_hv_indirect_read(const struct kvm_memory_slot *slot,
++			      struct kvm_plane *plane, gfn_t gfn,
++			      void *data, int offset, int len, bool atomic,
++			      unsigned long deny)
+ {
+-	return hv_indirect_copy(slot, gfn, data, offset, len, false, atomic);
++	return hv_indirect_copy(slot, plane, gfn, data, offset, len, false,
++				atomic, deny);
+ }
+ 
+-int kvm_arch_hv_indirect_write(const struct kvm_memory_slot *slot, gfn_t gfn,
++int kvm_arch_hv_indirect_write(const struct kvm_memory_slot *slot,
++			       struct kvm_plane *plane, gfn_t gfn,
+ 			       const void *data, int offset, int len)
+ {
+-	return hv_indirect_copy(slot, gfn, (void *)data, offset, len, true,
+-				false);
++	return hv_indirect_copy(slot, plane, gfn, (void *)data, offset, len,
++				true, false, KVM_MEMORY_ATTRIBUTE_NW);
+ }
+ 
+ /*
+@@ -914,8 +956,16 @@ static void hv_child_notify(struct kvm_vcpu *vcpu)
+ 
+ static void hv_child_yield(struct kvm_vcpu *cv, int why)
+ {
+-	set_bit(why, &cv->arch.hv_child_vp->yield);
+-	kvm_make_request(KVM_REQ_HV_CHILD_YIELD, cv);
++	struct kvm_vcpu *v;
++	int i;
++
++	set_bit(why, &kvm_hv_child_vp(cv)->yield);
++	/*
++	 * 0050k: the request must reach whichever plane twin runs (requests
++	 * are per twin); the kick goes to the running twin's pCPU anyway.
++	 */
++	vcpu_for_each_plane(cv->common, i, v)
++		kvm_make_request(KVM_REQ_HV_CHILD_YIELD, v);
+ 	kvm_vcpu_kick(cv);
+ }
+ 
+@@ -931,7 +981,7 @@ void kvm_arch_vcpu_wake_hook(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_vcpu *p0 = READ_ONCE(vcpu->common->vcpus[0]);
+ 	struct kvm_hv_dispatch *d = p0 ? READ_ONCE(p0->arch.hv_dispatch) : NULL;
+-	struct kvm_hv_child_vp *vp = READ_ONCE(vcpu->arch.hv_child_vp);
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);	/* 0050k: any plane */
+ 
+ 	if (d) {
+ 		struct kvm_vcpu *cv;
+@@ -972,7 +1022,7 @@ static enum hrtimer_restart hv_child_timer_fn(struct hrtimer *t)
+ 
+ void kvm_hv_child_arm_timer(struct kvm_vcpu *vcpu)
+ {
+-	struct kvm_hv_child_vp *vp = vcpu->arch.hv_child_vp;
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);
+ 	s64 left = ktime_to_ns(ktime_sub(vp->slice_end, ktime_get()));
+ 
+ 	hrtimer_start(&vp->timer,
+@@ -982,7 +1032,7 @@ void kvm_hv_child_arm_timer(struct kvm_vcpu *vcpu)
+ 
+ void kvm_hv_child_disarm_timer(struct kvm_vcpu *vcpu)
+ {
+-	hrtimer_cancel(&vcpu->arch.hv_child_vp->timer);
++	hrtimer_cancel(&kvm_hv_child_vp(vcpu)->timer);
+ }
+ 
+ /* ---- intercept messages and the register page ----------------------------- */
+@@ -1052,6 +1102,7 @@ static u16 hv_exec_state(struct kvm_vcpu *vcpu)
+ 	if (vcpu->arch.exception.injected || vcpu->arch.interrupt.injected ||
+ 	    vcpu->arch.nmi_injected)
+ 		es |= 1 << 6;
++	es |= (vcpu->plane_level & 0xf) << 7;		/* 0050k: Vtl */
+ 	if (kvm_x86_call(get_interrupt_shadow)(vcpu))
+ 		es |= 1 << 12;
+ 	return es;
+@@ -1129,7 +1180,7 @@ static int hv_io_insn_len(const u8 *b, int n, bool lm, bool *str, bool *rep)
+ 
+ static int hv_park(struct kvm_vcpu *vcpu, int r)
+ {
+-	struct kvm_hv_child_vp *vp = vcpu->arch.hv_child_vp;
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);
+ 
+ 	vp->parked = true;
+ 	vp->parked_ret = r;
+@@ -1323,13 +1374,20 @@ static int hv_exit_mem(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d)
+  * with KVM_HV_CHILD_ICPT set.  The VMM's own KVM_RUN of the child and
+  * KVM_PRE_FAULT_MEMORY never see the flag (vp->root is NULL then).
+  */
+-bool kvm_hv_child_attr_fault(struct kvm_vcpu *vcpu)
++bool kvm_hv_child_attr_fault(struct kvm_vcpu *vcpu, bool host_denied)
+ {
+-	struct kvm_hv_child_vp *vp = vcpu->arch.hv_child_vp;
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);
+ 	struct kvm_hv_child *c;
+ 
+ 	if (!vp || !READ_ONCE(vp->root))
+ 		return false;
++	/*
++	 * 0050k: in a child with VTL planes the attributes are the child's
++	 * own VTL protections, never the root's GPA view (kern/REQUESTS R1),
++	 * unless the HOST/VTL layers (K3) say the HOST layer refused it.
++	 */
++	if (kvm_hv_vsm_active(vcpu->kvm) && !host_denied)
++		return false;
+ 	c = to_hv_child(vcpu->kvm);
+ 	return c && rcu_access_pointer(c->icpt);
+ }
+@@ -1362,7 +1420,7 @@ static int hv_icpt_park(struct kvm_vcpu *vcpu, struct kvm_hv_child *c, int why)
+ static void hv_icpt_slot(struct kvm_vcpu *vcpu, struct kvm_hv_child *c,
+ 			 u64 t_exit)
+ {
+-	struct kvm_hv_child_vp *vp = vcpu->arch.hv_child_vp;
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);
+ 	struct kvm_run *run = vcpu->run;
+ 	u64 f = run->memory_fault.flags;
+ 	struct kvm_hv_icpt_slot s = {
+@@ -1455,6 +1513,93 @@ static int hv_exit_attr(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d)
+ 	return KVM_HV_RUN_INTERCEPT;
+ }
+ 
++/* ---- agent-cvsm (0050k): VSM inside the child ----------------------------- */
++
++/* hv_x64_execution_state as the reference host builds it for VTL intercepts */
++static u16 hv_vtl_icpt_exec_state(struct kvm_vcpu *vcpu)
++{
++	unsigned long cr0 = kvm_read_cr0(vcpu);
++	struct kvm_segment ss;
++	u16 cpl;
++
++	if (!(cr0 & X86_CR0_PE)) {
++		cpl = 0;
++	} else if (kvm_get_rflags(vcpu) & X86_EFLAGS_VM) {
++		cpl = 3;
++	} else {
++		kvm_get_segment(vcpu, &ss, VCPU_SREG_SS);
++		cpl = ss.dpl & 3;
++	}
++	return cpl | ((cr0 & X86_CR0_PE) ? 1 << 2 : 0) |
++	       ((cr0 & X86_CR0_AM) ? 1 << 3 : 0) |
++	       ((vcpu->arch.efer & EFER_LMA) ? 1 << 4 : 0);
++}
++
++/*
++ * A VTL protection fault of plane 0 (KVM_MEMORY_EXIT_FLAG_PLANE_PROT):
++ * with KVM_HV_CHILD_VSM_F_SECURE_ICPT the TLFS GPA intercept goes to the
++ * child's VTL1 in the kernel (the layout of the VMM's
++ * deliver_gpa_intercept(): no GVA, instruction bytes unless a fetch,
++ * the faulting VTL's GPRs); otherwise, or when it cannot be delivered,
++ * the exit is parked for the VMM unchanged.
++ */
++static int hv_exit_vtl_prot(struct kvm_vcpu *vcpu)
++{
++	static const int gpr[16] = {
++		VCPU_REGS_RAX, VCPU_REGS_RCX, VCPU_REGS_RDX, VCPU_REGS_RBX,
++		VCPU_REGS_RSP, VCPU_REGS_RBP, VCPU_REGS_RSI, VCPU_REGS_RDI,
++		VCPU_REGS_R8, VCPU_REGS_R9, VCPU_REGS_R10, VCPU_REGS_R11,
++		VCPU_REGS_R12, VCPU_REGS_R13, VCPU_REGS_R14, VCPU_REGS_R15,
++	};
++	struct kvm_hv_child *c = to_hv_child(vcpu->kvm);
++	struct kvm_run *run = vcpu->run;
++	u64 f = run->memory_fault.flags;
++	u8 access = (f & KVM_MEMORY_EXIT_FLAG_WRITE) ? 1 :
++		    (f & KVM_MEMORY_EXIT_FLAG_EXEC) ? 2 : 0;
++	u8 ilen = (f & KVM_MEMORY_EXIT_FLAG_INSN_VALID) ?
++		  min_t(u32, run->memory_fault.insn_len, 15) : 0;
++	u8 msg[HV_CHILD_MSG_SIZE] = { 0 }, *pl = msg + 16;
++	struct kvm_segment s;
++	int i;
++
++	if (!c || !(READ_ONCE(c->vsm_flags) & KVM_HV_CHILD_VSM_F_SECURE_ICPT))
++		goto park;
++
++	put_unaligned_le32(HVMSG_GPA_INTERCEPT, msg);
++	msg[4] = 0xf0;				/* hv_memory_intercept_message */
++	put_unaligned_le32(vcpu->vcpu_id, pl);
++	pl[4] = ilen & 0xf;
++	pl[5] = access;
++	put_unaligned_le16(hv_vtl_icpt_exec_state(vcpu), pl + 6);
++	kvm_get_segment(vcpu, &s, VCPU_SREG_CS);
++	hv_seg_to_hv(&s, pl + 8);
++	put_unaligned_le64(kvm_rip_read(vcpu), pl + 24);
++	put_unaligned_le64(kvm_get_rflags(vcpu), pl + 32);
++	put_unaligned_le32(6, pl + 40);			/* cache type WB */
++	if (ilen && access != 2) {
++		pl[44] = ilen;
++		memcpy(pl + 64, run->memory_fault.insn_bytes, ilen);
++	}
++	/* memory_access_info and gva stay 0 (reference host) */
++	put_unaligned_le64(run->memory_fault.gpa, pl + 56);
++	kvm_get_segment(vcpu, &s, VCPU_SREG_DS);
++	hv_seg_to_hv(&s, pl + 80);
++	kvm_get_segment(vcpu, &s, VCPU_SREG_SS);
++	hv_seg_to_hv(&s, pl + 96);
++	for (i = 0; i < 16; i++)
++		put_unaligned_le64(kvm_register_read_raw(vcpu, gpr[i]),
++				   pl + 112 + 8 * i);
++
++	if (kvm_hv_vtl_deliver_intercept(vcpu, msg, sizeof(msg))) {
++		atomic64_inc(&c->vsm_stat[KVM_HV_CHILD_VSM_S_SECURE_ICPT]);
++		return KVM_HV_RUN_SWITCH;
++	}
++park:
++	if (c)
++		atomic64_inc(&c->vsm_stat[KVM_HV_CHILD_VSM_S_ICPT_PARK]);
++	return hv_park(vcpu, -EFAULT);
++}
++
+ /*
+  * Translate an exit of the child's run loop (vcpu_enter_guest() returned
+  * @r <= 0).  The child is loaded.  Returns KVM_HV_RUN_CONTINUE to keep
+@@ -1464,6 +1609,25 @@ int kvm_hv_child_exit(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d, int r)
+ {
+ 	struct kvm_run *run = vcpu->run;
+ 
++	/*
++	 * 0050k: a VTL above 0 never sends the root an intercept from the
++	 * kernel (kern/REQUESTS R3): anything but an interruption goes to the
++	 * VMM, which sees the plane in KVM_HV_CHILD_VP_STATE.vtl.
++	 */
++	if (unlikely(vcpu->plane_level)) {
++		if (r == -EINTR || (!r && run->exit_reason == KVM_EXIT_INTR))
++			return KVM_HV_RUN_READY;
++		kvm_hv_child_vsm_stat(vcpu->kvm, KVM_HV_CHILD_VSM_S_PARK_HIGH);
++		return hv_park(vcpu, r < 0 ? r : 0);
++	}
++	if (unlikely(r == -EFAULT && run->exit_reason == KVM_EXIT_MEMORY_FAULT &&
++		     (run->memory_fault.flags & KVM_MEMORY_EXIT_FLAG_PLANE_PROT) &&
++		     !(run->memory_fault.flags &
++		       (KVM_MEMORY_EXIT_FLAG_HV_UNMAPPED |
++			KVM_MEMORY_EXIT_FLAG_HV_GPA_INTERCEPT)) &&
++		     kvm_hv_vsm_active(vcpu->kvm)))
++		return hv_exit_vtl_prot(vcpu);
++
+ 	if (r < 0) {
+ 		if (r == -EFAULT && run->exit_reason == KVM_EXIT_MEMORY_FAULT &&
+ 		    (run->memory_fault.flags &
+@@ -1601,6 +1765,61 @@ static struct kvm_hv_dispatch *hv_dispatch_get(struct kvm_vcpu *vcpu)
+ 	return d;
+ }
+ 
++/* 0050k: a plane twin with a completion only KVM_RUN may finish. */
++static bool hv_child_planes_busy(struct kvm_vcpu *cv)
++{
++	struct kvm_vcpu *v;
++	int i;
++
++	vcpu_for_each_plane(cv->common, i, v)
++		if (v->arch.complete_userspace_io)
++			return true;
++	return false;
++}
++
++/* 0050k: the plane the VP is in (the plane KVM_RUN would select). */
++static struct kvm_vcpu *hv_child_active_plane(struct kvm_vcpu *cv)
++{
++	struct kvm_vcpu *v, *top = NULL;
++	int i;
++
++	vcpu_for_each_plane(cv->common, i, v)
++		if (READ_ONCE(v->plane_state) == RUNNABLE)
++			top = v;
++	return top;
++}
++
++/*
++ * 0050k: may the kernel dispatch this VP of a child with VTL planes?  Root
++ * and child opted in, and the plane KVM_RUN would select is one the kernel
++ * may enter (as kvm_vcpu_select_plane(): none RUNNABLE means plane 0 unless
++ * the VMM stopped it).  A dispatch the root edited the register page for
++ * is only taken in plane 0 (the page is VTL0's).
++ */
++static bool hv_child_vsm_dispatchable(struct kvm_vcpu *vcpu,
++				      struct kvm_hv_root_cfg *cfg,
++				      struct kvm_hv_child_vp *vp,
++				      struct kvm_vcpu *cv)
++{
++	struct kvm_hv_child *c = to_hv_child(cv->kvm);
++	struct kvm_vcpu *top;
++	u8 hdr[8];
++
++	if (!(cfg->flags & KVM_HV_ROOT_F_CHILD_VSM) || !c ||
++	    !(READ_ONCE(c->vsm_flags) & KVM_HV_CHILD_VSM_F_DISPATCH))
++		return false;
++	top = hv_child_active_plane(cv);
++	if (!top)
++		return !cv->plane_user_stopped;
++	if (!top->plane_level || vp->regs_gfn == KVM_HV_NO_PAGE)
++		return true;
++	/* is_valid/dirty header of the register page: no edits pending */
++	if (kvm_vcpu_read_guest(vcpu, gfn_to_gpa(vp->regs_gfn), hdr,
++				sizeof(hdr)))
++		return false;
++	return !hdr[2] || !get_unaligned_le32(hdr + 4);
++}
++
+ /* The child behind (pid, vp), with its VM referenced and vcpu->mutex held. */
+ static struct kvm_vcpu *hv_child_vp_get(struct kvm_hv_root *r, u64 pid, u32 vpi)
+ {
+@@ -1626,6 +1845,9 @@ static struct kvm_vcpu *hv_child_vp_get(struct kvm_hv_root *r, u64 pid, u32 vpi)
+ 	/* A parked exit or a pending completion belongs to KVM_RUN. */
+ 	if (!vp->linked || vp->parked || cv->arch.complete_userspace_io)
+ 		goto unlock;
++	/* 0050k: ... on any VTL plane of the VP */
++	if (unlikely(cv->kvm->has_planes) && hv_child_planes_busy(cv))
++		goto unlock;
+ 	return cv;
+ 
+ unlock:
+@@ -1731,6 +1953,13 @@ static enum kvm_hv_fast_ret hv_dispatch_hcall(struct kvm_vcpu *vcpu,
+ 	if (!cv)
+ 		return KVM_HV_FAST_FORWARD;
+ 	vp = cv->arch.hv_child_vp;
++	/* 0050k: VTL planes in the child; nothing is committed yet */
++	if (unlikely(kvm_hv_vp_has_twins(cv)) &&
++	    !hv_child_vsm_dispatchable(vcpu, cfg, vp, cv)) {
++		kvm_hv_child_vsm_stat(cv->kvm, KVM_HV_CHILD_VSM_S_FWD);
++		hv_child_vp_put(cv);
++		return KVM_HV_FAST_FORWARD;
++	}
+ 
+ 	/* Committed: from here on the kernel answers this call. */
+ 	d->fast = h->fast;
+@@ -2317,7 +2546,7 @@ static u32 hv_evt_pick(struct kvm *root, struct kvm_hv_evt_root *ev,
+ bool kvm_hv_child_signal_event(struct kvm_vcpu *vcpu, bool fast, u64 ingpa,
+ 			       u64 *result)
+ {
+-	struct kvm_hv_child_vp *vp = vcpu->arch.hv_child_vp;
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);	/* 0050k */
+ 	struct kvm_hv_child *c = to_hv_child(vcpu->kvm);
+ 	struct kvm_vcpu *caller = READ_ONCE(vp->root), *rv;
+ 	struct kvm_hv_root_cfg *cfg;
+@@ -2810,6 +3039,44 @@ static int hv_icpt_ioctl(struct kvm *kvm, struct kvm_hv_child_icpt __user *argp)
+ 	return 0;
+ }
+ 
++/* 0050k: KVM_HV_CHILD_VSM on a child VM fd */
++static int hv_child_vsm_ioctl(struct kvm *kvm, struct kvm_hv_child_vsm __user *argp)
++{
++	struct kvm_hv_child *c = to_hv_child(kvm);
++	struct kvm_hv_child_vsm u;
++	int i;
++
++	if (!c)
++		return -EINVAL;
++	if (copy_from_user(&u, argp, sizeof(u)))
++		return -EFAULT;
++	if (u.reserved[0] || u.reserved[1])
++		return -EINVAL;
++	for (i = 0; i < KVM_HV_CHILD_VSM_NR_STATS; i++)
++		if (u.stats[i])
++			return -EINVAL;
++	switch (u.op) {
++	case KVM_HV_CHILD_VSM_SET:
++		if (u.flags & ~KVM_HV_CHILD_VSM_F_VALID)
++			return -EINVAL;
++		if (u.flags && !kvm_arch_planes_are_vtls(kvm))
++			return -EINVAL;
++		mutex_lock(&c->cfg_lock);
++		WRITE_ONCE(c->vsm_flags, u.flags);
++		mutex_unlock(&c->cfg_lock);
++		return 0;
++	case KVM_HV_CHILD_VSM_GET:
++		if (u.flags)
++			return -EINVAL;
++		u.flags = READ_ONCE(c->vsm_flags);
++		for (i = 0; i < KVM_HV_CHILD_VSM_NR_STATS; i++)
++			u.stats[i] = atomic64_read(&c->vsm_stat[i]);
++		return copy_to_user(argp, &u, sizeof(u)) ? -EFAULT : 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int hv_root_config(struct kvm *kvm, struct kvm_hv_root_config __user *argp)
+ {
+ 	struct kvm_hv_root_config uc;
+@@ -3132,6 +3399,8 @@ long kvm_hv_child_vm_ioctl(struct kvm *kvm, unsigned int ioctl,
+ 		return hv_evt_ioctl(kvm, argp);
+ 	case KVM_HV_CHILD_ICPT:					/* 0036k */
+ 		return hv_icpt_ioctl(kvm, argp);
++	case KVM_HV_CHILD_VSM:					/* 0050k */
++		return hv_child_vsm_ioctl(kvm, argp);
+ 	default:
+ 		return -ENOTTY;
+ 	}
+@@ -3149,17 +3418,40 @@ long kvm_hv_child_vm_ioctl(struct kvm *kvm, unsigned int ioctl,
+ static void hv_child_blocked_sw_timer(struct kvm_vcpu *vcpu,
+ 				      struct kvm_hv_child_vp *vp)
+ {
++	struct kvm_vcpu *v;
++	int i;
++
+ 	if (!lapic_in_kernel(vcpu) || !mutex_trylock(kvm_vcpu_mutex(vcpu)))
+ 		return;
+-	if (kvm_lapic_hv_timer_in_use(vcpu)) {
+-		vcpu_load(vcpu);
+-		kvm_lapic_switch_to_sw_timer(vcpu);
+-		vcpu_put(vcpu);
++	/* 0050k: the VP may be halted in any VTL plane */
++	vcpu_for_each_plane(vcpu->common, i, v) {
++		if (!lapic_in_kernel(v) || !kvm_lapic_hv_timer_in_use(v))
++			continue;
++		vcpu_load(v);
++		kvm_lapic_switch_to_sw_timer(v);
++		vcpu_put(v);
+ 		vp->sw_timer = true;
+ 	}
+ 	mutex_unlock(kvm_vcpu_mutex(vcpu));
+ }
+ 
++/*
++ * 0014d's check for a wake that came before 'blocked' was visible, on
++ * every VTL plane of the VP (0050k: an interrupt, timer or stimer of VTL1
++ * makes the VP runnable as well).
++ */
++static bool hv_child_vp_wake_pending(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu *v;
++	int i;
++
++	vcpu_for_each_plane(vcpu->common, i, v)
++		if (kvm_arch_dy_runnable(v) || kvm_cpu_has_pending_timer(v) ||
++		    kvm_hv_has_stimer_pending(v))
++			return true;
++	return false;
++}
++
+ long kvm_hv_child_vcpu_unlocked_ioctl(struct kvm_vcpu *vcpu,
+ 				      unsigned int ioctl, void __user *argp)
+ {
+@@ -3209,9 +3501,7 @@ long kvm_hv_child_vcpu_unlocked_ioctl(struct kvm_vcpu *vcpu,
+ 		 * stimer through kvm_arch_vcpu_runnable(), both with the vCPU
+ 		 * loaded; these two only read atomics / the APIC page.
+ 		 */
+-		if (us.blocked && (kvm_arch_dy_runnable(vcpu) ||
+-				   kvm_cpu_has_pending_timer(vcpu) ||
+-				   kvm_hv_has_stimer_pending(vcpu)) &&
++		if (us.blocked && hv_child_vp_wake_pending(vcpu) &&
+ 		    atomic_xchg(&vp->blocked, 0)) {
+ 			atomic_set(&vp->signal_pending, 1);
+ 			hv_child_notify(vcpu);
+@@ -3224,6 +3514,11 @@ long kvm_hv_child_vcpu_unlocked_ioctl(struct kvm_vcpu *vcpu,
+ 	us.blocked = atomic_read(&vp->blocked);
+ 	us.linked = READ_ONCE(vp->linked);
+ 	us.parked = READ_ONCE(vp->parked);
++	if (vcpu->kvm->has_planes) {			/* 0050k */
++		struct kvm_vcpu *top = hv_child_active_plane(vcpu);
++
++		us.vtl = top ? top->plane_level : 0;
++	}
+ 	us.last_root_vp = READ_ONCE(vp->last_root_vp);
+ 	us.dispatches = READ_ONCE(vp->dispatches);
+ 	us.intercepts = READ_ONCE(vp->intercepts);
+@@ -3255,8 +3550,9 @@ int kvm_hv_child_link_cap(struct kvm *kvm, struct kvm_enable_cap *cap)
+ 		return PTR_ERR(root);
+ 	r = to_hv_root(root);
+ 	ret = -EINVAL;
++	/* 0050k: VTL planes may exist already (VSM inside the child) */
+ 	if (root == kvm || !r || root->mm != kvm->mm || to_hv_child(root) ||
+-	    to_hv_root(kvm) || kvm->has_planes)
++	    to_hv_root(kvm))
+ 		goto put_root;
+ 
+ 	c = kzalloc(sizeof(*c), GFP_KERNEL_ACCOUNT);
+diff --git a/arch/x86/kvm/hv_child.h b/arch/x86/kvm/hv_child.h
+index 18d6349a7bce68b3d36ccaf1a3f4de34a81e1f6d..b85d3dddd0cf93ce8ddd979d1dcc826611acc8df 100644
+--- a/arch/x86/kvm/hv_child.h
++++ b/arch/x86/kvm/hv_child.h
+@@ -46,6 +46,7 @@ enum kvm_hv_run_out {
+ 	KVM_HV_RUN_BLOCKED,	/* BLOCKED / no event */
+ 	KVM_HV_RUN_INTERCEPT,	/* READY / INTERCEPT, message built */
+ 	KVM_HV_RUN_PARK,	/* exit for userspace: forward the dispatch */
++	KVM_HV_RUN_SWITCH,	/* 0050k: VTL plane switch, run the selected plane */
+ };
+ 
+ /* vp->yield bits */
+@@ -113,6 +114,43 @@ struct kvm_hv_dispatch {
+ 	u8 *inbuf;
+ };
+ 
++/*
++ * 0050k: the linked-VP state of a child vCPU's VP, from any of its VTL
++ * planes (it hangs off the plane-0 twin, which always exists first).
++ */
++static inline struct kvm_hv_child_vp *kvm_hv_child_vp(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu *p0;
++
++	if (likely(!vcpu->plane_level))
++		return READ_ONCE(vcpu->arch.hv_child_vp);
++	p0 = READ_ONCE(vcpu->common->vcpus[0]);
++	return p0 ? READ_ONCE(p0->arch.hv_child_vp) : NULL;
++}
++
++/*
++ * 0050k: VSM inside a child is in use once a VTL plane above 0 exists
++ * (KVM_CAP_PLANES >= 2 and KVM_CREATE_PLANE); a child that only enabled
++ * KVM_CAP_PLANES behaves exactly as before.
++ */
++static inline bool kvm_hv_vsm_active(struct kvm *kvm)
++{
++	return READ_ONCE(kvm->has_planes) && kvm_arch_planes_are_vtls(kvm);
++}
++
++/* 0050k: this VP has a vCPU in a plane above 0 (a VTL1 twin). */
++static inline bool kvm_hv_vp_has_twins(struct kvm_vcpu *vcpu)
++{
++	int i;
++
++	if (likely(!READ_ONCE(vcpu->kvm->has_planes)))
++		return false;
++	for (i = 1; i < KVM_MAX_PLANES; i++)
++		if (READ_ONCE(vcpu->common->vcpus[i]))
++			return true;
++	return false;
++}
++
+ static inline bool kvm_hv_dispatch_armed(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_hv_dispatch *d = vcpu->arch.hv_dispatch;
+@@ -174,7 +212,13 @@ bool kvm_hv_child_signal_event(struct kvm_vcpu *vcpu, bool fast, u64 ingpa,
+ void kvm_hv_child_evt_hold_woke(struct kvm_vcpu *vcpu);
+ 
+ /* mmu.c -> hv_child.c: agent-fault4 (0036k) VA-view attribute faults */
+-bool kvm_hv_child_attr_fault(struct kvm_vcpu *vcpu);
++bool kvm_hv_child_attr_fault(struct kvm_vcpu *vcpu, bool host_denied);
++
++/* 0050k: VSM inside a child */
++void kvm_hv_child_vsm_stat(struct kvm *kvm, int i);
++/* hyperv.c: an intercept message of a plane into the plane above it */
++bool kvm_hv_vtl_deliver_intercept(struct kvm_vcpu *vcpu, const void *msg,
++				  unsigned int len);
+ 
+ /* mmu.c <-> hv_child.c: indirect memslots */
+ struct kvm_hv_indirect {
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index d31a3476f9c6715c64fbb205f31e077f94bd2db0..bc9baac095e7e493fb8027fe931d4deebdab0bce 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -3562,6 +3562,49 @@ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 	return true;
+ }
+ 
++/*
++ * agent-cvsm (0050k): deliver an intercept message of plane @vcpu (a VTL
++ * protection fault inside a Hyper-V child) to the plane above it, as the
++ * VMM does for the root (hv-vsm.c hv_vsm_handle_protection_fault):
++ * message into SIM slot 0 of the higher plane's in-kernel SynIC, forced
++ * entry with entry reason INTERRUPT (the faulting instruction is not
++ * retired: it re-executes after the VtlReturn), then SINT0 asserted in
++ * the entered plane unless masked.  Everything that can refuse is checked
++ * before anything is written; false = nothing delivered, nothing moved,
++ * and the caller hands the fault to the VMM.  Child loaded, its SRCU held.
++ */
++bool kvm_hv_vtl_deliver_intercept(struct kvm_vcpu *vcpu, const void *msg,
++				  unsigned int len)
++{
++	int to = vcpu->plane_level + 1;
++	struct kvm_vcpu_hv_synic *synic;
++	struct kvm_vcpu *target;
++	gfn_t gfn;
++
++	if (len > sizeof(struct hv_message) || to >= KVM_MAX_PLANES ||
++	    !READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_inkernel_vtl_switch))
++		return false;
++	target = READ_ONCE(vcpu->common->vcpus[to]);
++	if (!target || !to_hv_vcpu(target) || !lapic_in_kernel(target) ||
++	    kvm_hv_vtl_entry_blocked(target) || !hv_vtl_assist_page_gpa(target))
++		return false;
++	synic = to_hv_synic(target);
++	if (!synic->active || !(synic->msg_page & HV_SYNIC_SIMP_ENABLE))
++		return false;
++	gfn = synic->msg_page >> PAGE_SHIFT;
++	if (synic_msg_page_write(target, gfn, msg,
++				 offsetof(struct hv_message_page,
++					  sint_message[0]), len))
++		return false;
++	if (!kvm_hv_vtl_interrupt_entry(vcpu, target))
++		return false;
++	kvm_make_request(KVM_REQ_EVENT, target);
++	kvm_make_request(KVM_REQ_PLANE_RESCHED, vcpu);
++	/* -ENOENT: SINT0 masked (the reference host raises nothing then) */
++	synic_set_irq(synic, 0);
++	return true;
++}
++
+ static int hv_vtl_switch_limit = -1;
+ module_param(hv_vtl_switch_limit, int, 0644);
+ 
+@@ -4149,6 +4192,10 @@ int kvm_hv_set_vtl_prot_flags(struct kvm *kvm, u64 flags)
+ 			if (!xa_empty(&hv->vtl_prot_pending[t]))
+ 				r = -EBUSY;
+ 	}
++	/* agent-cvsm 0050k (K3): HOST/VTL layers, sticky once on */
++	if (!r)
++		r = kvm_mem_attr_layers_enable(kvm,
++				flags & KVM_HYPERV_VTL_PROT_HOST_LAYER);
+ 	if (!r) {
+ 		WRITE_ONCE(hv->vtl_prot_flags, flags);
+ 		/* agent-kdp2: SYNC_RELAX also narrows the dirty log to NR/NW */
+@@ -4401,7 +4448,7 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 	 * runs signals a root event port; delivered here when the VMM pushed
+ 	 * the connection (hv_child.c), else the usual exit below.
+ 	 */
+-	if (unlikely(hc.code == HVCALL_SIGNAL_EVENT) && vcpu->arch.hv_child_vp &&
++	if (unlikely(hc.code == HVCALL_SIGNAL_EVENT) && kvm_hv_child_vp(vcpu) &&
+ 	    !hc.rep && !hc.var_cnt && !(hc.param & HV_HYPERCALL_RSVD_MASK) &&
+ 	    (kvm_hv_hcall_to_user(vcpu->kvm, hc.code) ||
+ 	     hv_check_hypercall_access(hv_vcpu, hc.code))) {
+diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
+index 3a95238c28f27d259b839fc65a64adebf30629b5..f2c8e47c1cb1d259bcbfc189dc1c5c786f5428eb 100644
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -4688,11 +4688,12 @@ static int kvm_mmu_faultin_pfn_gmem(struct kvm_vcpu *vcpu,
+ 	return RET_PF_CONTINUE;
+ }
+ 
+-static inline unsigned kvm_get_gfn_protections(struct kvm_vcpu *vcpu, gfn_t gfn)
++static inline unsigned kvm_attrs_to_protections(struct kvm_vcpu *vcpu,
++						gfn_t gfn, unsigned long attrs)
+ {
+ 	struct kvm *kvm = vcpu->kvm;
+ 	unsigned int access = ACC_HOST_ALL | ACC_READ_MASK;
+-	unsigned long attrs = kvm_plane_get_memory_attributes(vcpu->plane, gfn);
++
+ 	if (!attrs)
+ 		return access;
+ 
+@@ -4734,6 +4735,28 @@ static inline unsigned kvm_get_gfn_protections(struct kvm_vcpu *vcpu, gfn_t gfn)
+ 	return access;
+ }
+ 
++static inline unsigned kvm_get_gfn_protections(struct kvm_vcpu *vcpu, gfn_t gfn)
++{
++	return kvm_attrs_to_protections(vcpu, gfn,
++			kvm_plane_get_memory_attributes(vcpu->plane, gfn));
++}
++
++/*
++ * agent-cvsm 0050k (K3): with the HOST/VTL attribute layers, does the HOST
++ * layer alone refuse this access?  Then the fault is the parent's (no
++ * PLANE_PROT); otherwise it is a VTL protection fault.
++ */
++static bool kvm_attr_host_denies(struct kvm_vcpu *vcpu,
++				 struct kvm_page_fault *fault)
++{
++	unsigned long attrs = kvm_mem_attr_host(vcpu->kvm, fault->gfn);
++
++	return attrs &&
++	       __permission_fault(vcpu->arch.mmu,
++				  kvm_attrs_to_protections(vcpu, fault->gfn,
++							   attrs), fault);
++}
++
+ static int kvm_faultin_memory_protections(struct kvm_vcpu *vcpu,
+ 					  struct kvm_page_fault *fault)
+ {
+@@ -4910,6 +4933,35 @@ static int kvm_mmu_faultin_pfn_hv_indirect(struct kvm_vcpu *vcpu,
+ 	}
+ 	fault->host_access &= access;
+ 
++	/*
++	 * 0050k (agent-cvsm): in a child with VTL planes the plane's memory
++	 * attributes are the child's own VTL protections.  They apply after
++	 * the parent's view: a map denial above is the root's intercept, a
++	 * denial here a PLANE_PROT exit (a secure intercept to the child's
++	 * VTL1), exactly as for an ordinary memslot.  No shadow-stack grant
++	 * on a page the parent did not map writable.  Plane 0's mixed
++	 * attributes are tracked in the child slot's own lpage_info.
++	 */
++	if (unlikely(kvm_hv_vsm_active(vcpu->kvm))) {
++		if (kvm_faultin_memory_protections(vcpu, fault)) {
++			kvm_hv_indirect_unlock(&x);
++			/* K3: a HOST-layer denial is the root's intercept */
++			if (kvm_attr_host_denies(vcpu, fault))
++				return kvm_hv_indirect_fault_exit(vcpu, fault,
++					KVM_MEMORY_EXIT_FLAG_HV_GPA_INTERCEPT);
++			kvm_mmu_prepare_memory_fault_exit(vcpu, fault);
++			vcpu->run->memory_fault.flags |=
++				KVM_MEMORY_EXIT_FLAG_PLANE_PROT;
++			return -EFAULT;
++		}
++		if (!(x.perms & HV_MAP_GPA_WRITABLE))
++			fault->host_access &= ~ACC_SSS_MASK;
++		if (!vcpu->plane_level && fault->max_level > PG_LEVEL_4K &&
++		    lpage_info_slot(fault->gfn, fault->slot,
++				    PG_LEVEL_2M)->disallow_lpage)
++			fault->max_level = PG_LEVEL_4K;
++	}
++
+ 	/*
+ 	 * 2 MiB only for a 2 MiB entry whose root range is a 2 MiB host
+ 	 * mapping the root's own memslot could map huge; the child GFN and the
+@@ -4991,13 +5043,16 @@ static int kvm_mmu_faultin_pfn(struct kvm_vcpu *vcpu,
+ #endif
+ 
+ 	if (kvm_faultin_memory_protections(vcpu, fault)) {
++		/* 0050k K3: HOST-layer denials are not plane protections */
++		bool host = kvm_attr_host_denies(vcpu, fault);
++
+ 		kvm_mmu_prepare_memory_fault_exit(vcpu, fault);
+-		if (kvm_arch_max_planes(kvm) > 1)
++		if (kvm_arch_max_planes(kvm) > 1 && !host)
+ 			vcpu->run->memory_fault.flags |= KVM_MEMORY_EXIT_FLAG_PLANE_PROT;
+ #ifdef CONFIG_KVM_HYPERV
+ 		/* 0036k: a linked child VP in an in-kernel dispatch */
+ 		if (unlikely(vcpu->arch.hv_child_vp) &&
+-		    kvm_hv_child_attr_fault(vcpu))
++		    kvm_hv_child_attr_fault(vcpu, host))
+ 			vcpu->run->memory_fault.flags |= KVM_MEMORY_EXIT_FLAG_HV_ATTR;
+ #endif
+ 		return -EFAULT;
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 1e6a7515c82747d05d6ac08c018d139cb148a54c..ed6d806b13b0b6c2f2550367d1ccecd8750066ee 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -2248,8 +2248,12 @@ static int kvm_msr_user_space(struct kvm_vcpu *vcpu, u32 index,
+ 	vcpu->run->exit_reason = exit_reason;
+ 	vcpu->run->msr.error = 0;
+ 	memset(vcpu->run->msr.pad, 0, sizeof(vcpu->run->msr.pad));
+-	if (r == KVM_MSR_RET_HV_USER)
+-		vcpu->run->msr.pad[KVM_MSR_EXIT_PAD_PLANE] = vcpu->plane_level;
++	/*
++	 * 0050k: every MSR exit names its plane (the VMM's MSR filter applies
++	 * to all planes of a VM; a child's VTL1 overlay MSRs exit like VTL0's).
++	 * Plane 0 reads 0 as before.
++	 */
++	vcpu->run->msr.pad[KVM_MSR_EXIT_PAD_PLANE] = vcpu->plane_level;
+ 	vcpu->run->msr.reason = msr_reason;
+ 	vcpu->run->msr.index = index;
+ 	vcpu->run->msr.data = data;
+@@ -2724,6 +2728,29 @@ static int kvm_set_tsc_khz(struct kvm_vcpu *vcpu, u32 user_tsc_khz)
+ 	return set_tsc_khz(vcpu, user_tsc_khz, use_scaling);
+ }
+ 
++/*
++ * agent-cvsm 0050k: KVM_SET_TSC_KHZ on a plane-0 vCPU also sets its VTL
++ * plane twins (one guest TSC per VP).  Called with @vcpu loaded; each
++ * twin is swapped in around its update (the multiplier is a VMCS field).
++ */
++static void kvm_set_tsc_khz_twins(struct kvm_vcpu *vcpu, u32 user_tsc_khz)
++{
++	struct kvm_vcpu *v;
++	int i;
++
++	if (vcpu->plane_level || likely(!READ_ONCE(vcpu->kvm->has_planes)))
++		return;
++	vcpu_for_each_plane(vcpu->common, i, v) {
++		if (v == vcpu)
++			continue;
++		vcpu_put(vcpu);
++		vcpu_load(v);
++		kvm_set_tsc_khz(v, user_tsc_khz);
++		vcpu_put(v);
++		vcpu_load(vcpu);
++	}
++}
++
+ static u64 compute_guest_tsc(struct kvm_vcpu *vcpu, s64 kernel_ns)
+ {
+ 	u64 tsc = pvclock_scale_delta(kernel_ns-vcpu->arch.this_tsc_nsec,
+@@ -6890,8 +6917,10 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
+ 		if (user_tsc_khz == 0)
+ 			user_tsc_khz = tsc_khz;
+ 
+-		if (!kvm_set_tsc_khz(vcpu, user_tsc_khz))
++		if (!kvm_set_tsc_khz(vcpu, user_tsc_khz)) {
+ 			r = 0;
++			kvm_set_tsc_khz_twins(vcpu, user_tsc_khz);	/* 0050k */
++		}
+ 
+ 		goto out;
+ 	}
+@@ -8123,6 +8152,7 @@ set_pit2_out:
+ 	case KVM_HV_GPA_TRANSLATE:
+ 	case KVM_HV_EVT:			/* agent-io5 */
+ 	case KVM_HV_CHILD_ICPT:			/* agent-fault4 (0036k) */
++	case KVM_HV_CHILD_VSM:			/* agent-cvsm (0050k) */
+ 		r = kvm_hv_child_vm_ioctl(kvm, ioctl, argp);
+ 		break;
+ #endif
+@@ -13336,7 +13366,7 @@ module_param(hv_child_halt_poll_ns, uint, 0644);
+ 
+ static bool kvm_hv_child_halt_poll(struct kvm_vcpu *vcpu)
+ {
+-	struct kvm_hv_child_vp *vp = vcpu->arch.hv_child_vp;
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);	/* 0050k */
+ 	u64 max = min_t(u64, READ_ONCE(hv_child_halt_poll_ns), NSEC_PER_MSEC);
+ 	s64 hold = READ_ONCE(vp->evt_hold_until);	/* agent-io5 */
+ 	ktime_t start, stop, now;
+@@ -13436,7 +13466,7 @@ static void kvm_hv_child_halt_poll_grow(struct kvm_hv_child_vp *vp)
+  */
+ static int kvm_hv_child_unhalt(struct kvm_vcpu *vcpu)
+ {
+-	struct kvm_hv_child_vp *vp = vcpu->arch.hv_child_vp;
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);	/* 0050k */
+ 	bool sw = false;
+ 
+ 	/*
+@@ -13491,6 +13521,25 @@ wake:
+ 	return KVM_HV_RUN_CONTINUE;
+ }
+ 
++/*
++ * 0050k: would kvm_vcpu_select_plane() pick @vcpu again?  (VTL planes: the
++ * highest RUNNABLE plane runs.)
++ */
++static bool kvm_hv_child_plane_current(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu *v;
++	int i;
++
++	if (vcpu->plane_state != RUNNABLE)
++		return false;
++	for (i = vcpu->plane_level + 1; i < KVM_MAX_PLANES; i++) {
++		v = READ_ONCE(vcpu->common->vcpus[i]);
++		if (v && v->plane_state == RUNNABLE)
++			return false;
++	}
++	return true;
++}
++
+ /*
+  * Run a linked Hyper-V child vCPU for the in-kernel DispatchVp armed on a
+  * root vCPU (hv_child.c).  The root vCPU is put; the caller holds the
+@@ -13498,9 +13547,11 @@ wake:
+  * __kvm_arch_vcpu_ioctl_run() and vcpu_run() for a vCPU whose exits go to
+  * the root partition instead of userspace.
+  */
+-int kvm_hv_child_run(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d)
++static int __kvm_hv_child_run(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d,
++			      bool first)
+ {
+-	struct kvm_hv_child_vp *vp = vcpu->arch.hv_child_vp;
++	struct kvm_hv_child_vp *vp = kvm_hv_child_vp(vcpu);
++	bool vsm = kvm_hv_vsm_active(vcpu->kvm);
+ 	int out = KVM_HV_RUN_READY;
+ 	unsigned long y;
+ 	int r;
+@@ -13517,16 +13568,23 @@ int kvm_hv_child_run(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d)
+ 	kvm_load_guest_fpu(vcpu);
+ 	kvm_vcpu_srcu_read_lock(vcpu);
+ 
+-	kvm_clear_request(KVM_REQ_HV_CHILD_YIELD, vcpu);
+-	WRITE_ONCE(vp->yield, 0);
+-	kvm_hv_child_halt_poll_grow(vp);	/* 0014hp */
+-	if (vp->sw_timer) {
+-		vp->sw_timer = false;
+-		if (lapic_in_kernel(vcpu))
+-			kvm_lapic_switch_to_hv_timer(vcpu);
++	/*
++	 * 0050k: once per dispatch; a VTL switch inside it re-enters here for
++	 * the other plane and must not lose a yield that arrived meanwhile.
++	 */
++	if (first) {
++		kvm_clear_request(KVM_REQ_HV_CHILD_YIELD, vcpu);
++		WRITE_ONCE(vp->yield, 0);
++		kvm_hv_child_halt_poll_grow(vp);	/* 0014hp */
++		if (vp->sw_timer) {
++			vp->sw_timer = false;
++			if (lapic_in_kernel(vcpu))
++				kvm_lapic_switch_to_hv_timer(vcpu);
++		}
++		/* plane 0 only: hv_child_vsm_dispatchable() */
++		if (d->regs_dirty)
++			kvm_hv_child_apply_regs(vcpu, d);
+ 	}
+-	if (d->regs_dirty)
+-		kvm_hv_child_apply_regs(vcpu, d);
+ 
+ 	vcpu->run->exit_reason = KVM_EXIT_UNKNOWN;
+ 	r = kvm_x86_vcpu_pre_run(vcpu);
+@@ -13558,10 +13616,36 @@ int kvm_hv_child_run(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d)
+ 		if (kvm_vcpu_running(vcpu)) {
+ 			r = vcpu_enter_guest(vcpu);
+ 			if (unlikely(vcpu->common->plane_switch)) {
+-				/* No planes in a child; never leave on one. */
+-				vcpu->common->plane_switch = false;
+-				if (!r)
+-					r = 1;
++				/*
++				 * 0050k: a VTL switch (in-kernel VtlCall/
++				 * VtlReturn, forced higher-VTL entry): the
++				 * caller selects and runs the other plane.
++				 * As in kvm_arch_vcpu_ioctl_run(), a switch
++				 * is acted on when the run loop stops (r == 0,
++				 * KVM_REQ_PLANE_RESCHED); r > 0 runs on into
++				 * that request.  Without planes, never leave
++				 * on one.
++				 */
++				if (vsm) {
++					if (!r && !kvm_hv_child_plane_current(vcpu)) {
++						out = KVM_HV_RUN_SWITCH;
++						break;
++					}
++					/*
++					 * A reschedule that selects this
++					 * plane again (the request every
++					 * plane state change raises on both
++					 * twins): no put/load, keep going.
++					 */
++					if (!r) {
++						vcpu->common->plane_switch = false;
++						r = 1;
++					}
++				} else {
++					vcpu->common->plane_switch = false;
++					if (!r)
++						r = 1;
++				}
+ 			}
+ 			if (r <= 0) {
+ 				out = kvm_hv_child_exit(vcpu, d, r);
+@@ -13605,7 +13689,12 @@ int kvm_hv_child_run(struct kvm_vcpu *vcpu, struct kvm_hv_dispatch *d)
+ 		}
+ 	}
+ 	kvm_hv_child_disarm_timer(vcpu);
+-	if (out != KVM_HV_RUN_PARK)
++	/*
++	 * 0050k: the register page is VTL0's: captured only when the
++	 * dispatch ends with the VP in plane 0 (kern/REQUESTS R4).
++	 */
++	if (out != KVM_HV_RUN_PARK && out != KVM_HV_RUN_SWITCH &&
++	    !vcpu->plane_level && vcpu->plane_state == RUNNABLE)
+ 		kvm_hv_child_capture_regs(vcpu, d);
+ done:
+ 	kvm_vcpu_srcu_read_unlock(vcpu);
+@@ -13618,11 +13707,87 @@ done:
+ 	    kvm_lapic_hv_timer_in_use(vcpu)) {
+ 		kvm_lapic_switch_to_sw_timer(vcpu);
+ 		vp->sw_timer = true;
++	} else if (vcpu->plane_level && lapic_in_kernel(vcpu) &&
++		   kvm_lapic_hv_timer_in_use(vcpu)) {
++		/* 0050k: a suspended higher plane's timer must keep firing */
++		kvm_lapic_switch_to_sw_timer(vcpu);
+ 	}
+ 	vcpu->common->wants_to_run = false;
+ 	vcpu_put(vcpu);
+ 	return out;
+ }
++
++/*
++ * 0050k (agent-cvsm): the dispatch of a child VP whose VM has VTL planes
++ * runs whatever plane is active and follows the in-kernel VTL switches
++ * (kvm_arch_vcpu_ioctl_run()'s plane loop, FPU carry included) until the
++ * dispatch ends.  Between two planes it gives the thread back on what
++ * would end the run loop: slice, suspend, root caller event, signal.
++ * @cv is the linked plane-0 vCPU.
++ */
++int kvm_hv_child_run(struct kvm_vcpu *cv, struct kvm_hv_dispatch *d)
++{
++	struct kvm_vcpu_common *common = cv->common;
++	struct kvm_hv_child_vp *vp = cv->arch.hv_child_vp;
++	struct kvm_vcpu *vcpu = cv;
++	bool first = true;
++	unsigned long y;
++	int out;
++
++	if (!kvm_hv_vp_has_twins(cv))
++		return __kvm_hv_child_run(cv, d, true);
++
++	for (;;) {
++		vcpu = kvm_vcpu_select_plane(cv);
++		if (!vcpu) {
++			/* plane 0 stopped by the VMM, nothing runnable */
++			vcpu = cv;
++			out = KVM_HV_RUN_READY;
++			break;
++		}
++		if (common->vtl_fpu_from >= 0) {
++			struct kvm_vcpu *prev;
++
++			prev = common->vtl_fpu_from < KVM_MAX_PLANES ?
++			       common->vcpus[common->vtl_fpu_from] : NULL;
++			common->vtl_fpu_from = -1;
++			if (prev && prev != vcpu &&
++			    prev->arch.guest_fpu.fpstate &&
++			    vcpu->arch.guest_fpu.fpstate)
++				kvm_hv_vtl_carry_fpu(prev, vcpu);
++		}
++		common->plane_switch = false;
++
++		out = __kvm_hv_child_run(vcpu, d, first);
++		first = false;
++		if (out != KVM_HV_RUN_SWITCH)
++			break;
++		kvm_hv_child_vsm_stat(cv->kvm, KVM_HV_CHILD_VSM_S_SWITCH);
++
++		out = KVM_HV_RUN_READY;
++		if (READ_ONCE(vp->explicit_suspend) ||
++		    READ_ONCE(vp->dispatch_suspend))
++			break;
++		y = xchg(&vp->yield, 0);
++		if (y & (BIT(HV_YIELD_SLICE) | BIT(HV_YIELD_SUSPEND)))
++			break;
++		if ((y & BIT(HV_YIELD_CALLER)) && vp->caller_intr)
++			break;
++		if (ktime_compare(ktime_get(), vp->slice_end) >= 0)
++			break;
++		if (__xfer_to_guest_mode_work_pending() &&
++		    kvm_xfer_to_guest_mode_handle_work(vcpu))
++			break;		/* signal: the root sees it next */
++	}
++	/*
++	 * Ended right after a switch: the entered plane runs at the next
++	 * dispatch (or KVM_RUN), which selects it.  The register page was
++	 * not captured (it stays invalid for the root).
++	 */
++	if (vcpu->plane_level || vcpu->plane_state != RUNNABLE)
++		kvm_hv_child_vsm_stat(cv->kvm, KVM_HV_CHILD_VSM_S_END_HIGH);
++	return out;
++}
+ #endif /* CONFIG_KVM_HYPERV */
+ 
+ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu_plane0)
+@@ -14590,7 +14755,14 @@ int kvm_arch_vcpu_create(struct kvm_vcpu *vcpu)
+ 	kvm_xen_init_vcpu(vcpu);
+ 	vcpu_load(vcpu);
+ 	kvm_vcpu_after_set_cpuid(vcpu);
+-	kvm_set_tsc_khz(vcpu, vcpu->kvm->arch.default_tsc_khz);
++	/*
++	 * agent-cvsm 0050k: a VTL plane twin runs at its plane-0 sibling's
++	 * guest TSC frequency (KVM_SET_TSC_KHZ is a plane-0 vCPU ioctl).
++	 */
++	kvm_set_tsc_khz(vcpu, vcpu->plane_level && vcpu->common->vcpus[0] &&
++			      vcpu->common->vcpus[0]->arch.virtual_tsc_khz ?
++			      vcpu->common->vcpus[0]->arch.virtual_tsc_khz :
++			      vcpu->kvm->arch.default_tsc_khz);
+ 	kvm_vcpu_reset(vcpu, false);
+ 	/*
+ 	 * XCR0 is shared across planes.  A twin created after its plane-0
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index 70f129221a995da12c551b97964e9b6883079118..3141bc0cb13ed35d1144e9499d52762e76ffbbb9 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -964,6 +964,12 @@ struct kvm_plane {
+ 	 * Protected by slots_lock (for writes) and RCU (for reads).
+ 	 */
+ 	struct xarray mem_attrs;
++	/*
++	 * agent-cvsm 0050k (K3): with kvm->mem_attrs.layers, this plane's
++	 * VTL layer; mem_attrs (or plane 0's kvm->mem_attrs.array) then holds
++	 * the effective HOST | VTL value.  slots_lock.
++	 */
++	struct xarray mem_attr_vtl;
+ #endif
+ 
+ 	/*
+@@ -1112,6 +1118,13 @@ struct kvm {
+ 		/* Protected by slots_lock (for writes) and RCU (for reads) */
+ 		struct xarray array;
+ 		u64 generation;
++		/*
++		 * agent-cvsm 0050k (K3, KVM_HYPERV_VTL_PROT_HOST_LAYER): the
++		 * HOST layer (the parent's view of a Hyper-V child, all
++		 * planes); set once, under slots_lock.
++		 */
++		bool layers;
++		struct xarray host;
+ 	} mem_attrs;
+ 	/* agent-kdp: plane-0 attribute change log, 1 bit per 512 gfns */
+ 	struct {
+@@ -2208,9 +2221,17 @@ static inline bool kvm_slot_hv_indirect(const struct kvm_memory_slot *slot)
+  */
+ unsigned long kvm_arch_hv_indirect_hva(const struct kvm_memory_slot *slot,
+ 				       gfn_t gfn, bool write);
+-int kvm_arch_hv_indirect_read(const struct kvm_memory_slot *slot, gfn_t gfn,
+-			      void *data, int offset, int len, bool atomic);
+-int kvm_arch_hv_indirect_write(const struct kvm_memory_slot *slot, gfn_t gfn,
++/*
++ * 0050k: @plane is the accessing plane (its overlays; in a child with VTL
++ * planes also its memory attributes, @deny = the attribute bits that
++ * refuse the read).
++ */
++int kvm_arch_hv_indirect_read(const struct kvm_memory_slot *slot,
++			      struct kvm_plane *plane, gfn_t gfn,
++			      void *data, int offset, int len, bool atomic,
++			      unsigned long deny);
++int kvm_arch_hv_indirect_write(const struct kvm_memory_slot *slot,
++			       struct kvm_plane *plane, gfn_t gfn,
+ 			       const void *data, int offset, int len);
+ void kvm_arch_hv_mn_invalidate_start(struct kvm *kvm, unsigned long start,
+ 				     unsigned long end, bool may_block);
+@@ -2980,6 +3001,14 @@ int kvm_plane_set_mem_attributes_locked(struct kvm_plane *plane, gfn_t start,
+ 					bool *need_sync);
+ int kvm_plane_clear_prot_attributes_locked(struct kvm_plane *plane,
+ 					   bool *need_sync);
++/* agent-cvsm 0050k (K3) */
++int kvm_mem_attr_layers_enable(struct kvm *kvm, bool on);
++static inline unsigned long kvm_mem_attr_host(struct kvm *kvm, gfn_t gfn)
++{
++	if (likely(!READ_ONCE(kvm->mem_attrs.layers)))
++		return 0;
++	return xa_to_value(xa_load(&kvm->mem_attrs.host, gfn));
++}
+ bool kvm_plane_range_has_any_attrs(struct kvm_plane *plane, gfn_t start,
+ 				   gfn_t end);
+ bool kvm_range_has_any_memory_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 05fc70a794315ae498d3dd658f6fb25e2e63705a..8c431b474cfd2f73dbdf5f6b8d6c156bb1d64482 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1169,6 +1169,7 @@ struct kvm_enable_cap {
+ 						 KVM_HYPERV_USER_EXIT_HCALL_SET | \
+ 						 KVM_HYPERV_USER_EXIT_SYNTH_MSR)
+ #define KVM_HYPERV_USER_HCALL_BITMAP_BYTES	(0x10000 / 8)
++/* Every MSR exit reports the plane in this pad byte, including filter exits. */
+ #define KVM_MSR_EXIT_PAD_PLANE			0
+ 
+ /*
+@@ -1239,13 +1240,27 @@ struct kvm_hv_gfn_age {
+  * read-only -> writable).  Tightenings are left to userspace's poll.
+  */
+ #define KVM_HYPERV_VTL_PROT_SYNC_RELAX		(1ULL << 6)
++/*
++ * agent-cvsm 0050k (K3): two attribute layers (Hyper-V child VSM).  The
++ * effective attributes of a plane are HOST | VTL(plane).  HOST: the parent's
++ * view, written with KVM_SET_MEMORY_ATTRIBUTES_HOST on the VM fd, applies
++ * to every plane (planes created later inherit it).  VTL: everything else
++ * (KVM_SET_MEMORY_ATTRIBUTES without HOST on the plane's fd, in-kernel
++ * ModifyVtlProtectionMask, deferred protections, OP_RESET).  A protection
++ * fault exits with KVM_MEMORY_EXIT_FLAG_PLANE_PROT only if the HOST layer
++ * alone allows the access.  Only PROT bits (+SSS in the VTL layer).
++ * Enabling needs every plane without attributes; once on it stays on
++ * (a later flags value without it is refused with -EBUSY).
++ */
++#define KVM_HYPERV_VTL_PROT_HOST_LAYER		(1ULL << 7)
+ #define KVM_HYPERV_VTL_PROT_VALID_FLAGS	(KVM_HYPERV_VTL_PROT_INKERNEL | \
+ 					 KVM_HYPERV_VTL_PROT_SKIP_PLANE_OVERLAYS | \
+ 					 KVM_HYPERV_VTL_PROT_RELAXED_SYNC | \
+ 					 KVM_HYPERV_VTL_PROT_SPLIT_EXEC | \
+ 					 KVM_HYPERV_VTL_PROT_SSS | \
+ 					 KVM_HYPERV_VTL_PROT_SYNC_EXIT | \
+-					 KVM_HYPERV_VTL_PROT_SYNC_RELAX)
++					 KVM_HYPERV_VTL_PROT_SYNC_RELAX | \
++					 KVM_HYPERV_VTL_PROT_HOST_LAYER)
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;
+@@ -1923,6 +1938,13 @@ struct kvm_memory_attributes {
+ };
+ 
+ #define KVM_SET_MEMORY_ATTRIBUTES_FAST	(1ULL << 0)	/* 0028b */
++/*
++ * agent-cvsm 0050k (K3): with KVM_HYPERV_VTL_PROT_HOST_LAYER on the VM, a
++ * VM-fd KVM_SET_MEMORY_ATTRIBUTES with this flag writes the HOST layer
++ * (NR/NW/NX/NX_KERNEL/NX_USER, every plane); without it the call writes the
++ * VTL layer of the fd's plane.  Refused without the layers.
++ */
++#define KVM_SET_MEMORY_ATTRIBUTES_HOST	(1ULL << 1)
+ 
+ #define KVM_MEMORY_ATTRIBUTE_NR		       (1ULL << 0)
+ #define KVM_MEMORY_ATTRIBUTE_NW		       (1ULL << 1)
+@@ -2074,8 +2096,11 @@ struct kvm_hyperv_vtl_prot {
+ /* bit 2 is taken by KVM_HV_ROOT_F_VIEW_MAP (agent-fault3, not in this set) */
+ #define KVM_HV_ROOT_F_EVENTS		(1U << 3)	/* child 0x5d to root ports (KVM_HV_EVT) */
+ #define KVM_HV_ROOT_F_ICPT		(1U << 4)	/* VA-view GPA_INTERCEPTs (KVM_HV_CHILD_ICPT) */
++/* agent-cvsm (0050k): DispatchVp of children with VTL planes (KVM_HV_CHILD_VSM) */
++#define KVM_HV_ROOT_F_CHILD_VSM		(1U << 5)
+ #define KVM_HV_ROOT_F_VALID		(KVM_HV_ROOT_F_DISPATCH | KVM_HV_ROOT_F_GPA_MAP | \
+-					 KVM_HV_ROOT_F_EVENTS | KVM_HV_ROOT_F_ICPT)
++					 KVM_HV_ROOT_F_EVENTS | KVM_HV_ROOT_F_ICPT | \
++					 KVM_HV_ROOT_F_CHILD_VSM)
+ #define KVM_HV_ROOT_MAX_RAM		16
+ 
+ struct kvm_hv_root_range {
+@@ -2188,7 +2213,7 @@ struct kvm_hv_child_vp_state {
+ 	__u8  linked;		/* out */
+ 	__u8  signal_pending;	/* out */
+ 	__u8  parked;		/* out: an exit waits for KVM_RUN on this vCPU */
+-	__u8  pad;
++	__u8  vtl;		/* out (0050k): plane the VP is in = plane of a parked exit */
+ 	__u32 last_root_vp;	/* out: VP index of the root VP that last dispatched it */
+ 	__u64 dispatches;	/* out: in-kernel dispatches */
+ 	__u64 intercepts;	/* out: intercept messages written by the kernel */
+@@ -2355,4 +2380,61 @@ struct kvm_hv_icpt_slot {
+ 
+ #define KVM_HV_CHILD_ICPT	_IOWR(KVMIO, 0xf9, struct kvm_hv_child_icpt)
+ 
++/*
++ * agent-cvsm (0050k): VSM (VTL1) inside a Hyper-V child partition.
++ *
++ * A child VM gets VTL planes exactly like the root: KVM_CAP_PLANES (2),
++ * KVM_CREATE_PLANE(1), plane vCPUs, KVM_CAP_HYPERV_VTL_SWITCH and
++ * KVM_CAP_HYPERV_VTL_PROT on the CHILD VM fd (KVM_CAP_HV_CHILD may come
++ * before or after KVM_CAP_PLANES/KVM_CREATE_PLANE, still before any vCPU or
++ * memslot).  On a child with planes the child's plane memory attributes are
++ * VTL protections and are enforced on KVM_MEM_HV_INDIRECT slots too (after
++ * the GPA map: a map denial is the root's intercept, a VTL protection fault
++ * is a KVM_MEMORY_EXIT_FLAG_PLANE_PROT exit / a secure intercept to VTL1).
++ *
++ * KVM_HV_CHILD_VSM (child VM fd):
++ *   SET: flags = KVM_HV_CHILD_VSM_F_*; needs the child linked
++ *        (KVM_CAP_HV_CHILD) and KVM_CAP_PLANES >= 2 on it.
++ *   GET: flags and stats[] out.
++ *   DISPATCH: with KVM_HV_ROOT_F_CHILD_VSM in the root's config, the root's
++ *        in-kernel DispatchVp runs the VP in whatever plane is active and
++ *        follows in-kernel VTL switches (VtlCall/VtlReturn, forced higher-
++ *        VTL interrupt entries) without leaving the dispatch.  Without it
++ *        a dispatch of a VP of a child with planes is forwarded to the VMM.
++ *        Exits of planes > 0 that the kernel does not complete are parked
++ *        (KVM_HV_CHILD_VP_STATE.vtl says which plane); the register page is
++ *        captured only when the dispatch ends in plane 0.
++ *   SECURE_ICPT: a plane-0 VTL protection fault inside such a dispatch is
++ *        delivered in the kernel as the TLFS GPA intercept to plane 1 (SIM
++ *        slot 0 of plane 1's in-kernel SynIC, SINT0 asserted, forced entry
++ *        with entry reason INTERRUPT), as the VMM does for the root.  Not
++ *        deliverable (no SynIC message page, no VP assist page, plane never
++ *        entered, ...) -> parked as without the flag.
++ * Unused fields must be 0.
++ */
++#define KVM_HV_CHILD_VSM_SET		1
++#define KVM_HV_CHILD_VSM_GET		2
++
++#define KVM_HV_CHILD_VSM_F_DISPATCH	(1U << 0)
++#define KVM_HV_CHILD_VSM_F_SECURE_ICPT	(1U << 1)
++#define KVM_HV_CHILD_VSM_F_VALID	(KVM_HV_CHILD_VSM_F_DISPATCH | \
++					 KVM_HV_CHILD_VSM_F_SECURE_ICPT)
++
++#define KVM_HV_CHILD_VSM_NR_STATS	8
++#define KVM_HV_CHILD_VSM_S_SWITCH	0	/* plane switches inside in-kernel dispatches */
++#define KVM_HV_CHILD_VSM_S_SECURE_ICPT	1	/* secure intercepts delivered in the kernel */
++#define KVM_HV_CHILD_VSM_S_ICPT_PARK	2	/* VTL protection faults parked to the VMM */
++#define KVM_HV_CHILD_VSM_S_PARK_HIGH	3	/* exits of planes > 0 parked to the VMM */
++#define KVM_HV_CHILD_VSM_S_FWD		4	/* dispatches forwarded before running */
++#define KVM_HV_CHILD_VSM_S_END_HIGH	5	/* dispatches that ended in a plane > 0 */
++
++struct kvm_hv_child_vsm {
++	__u32 op;
++	__u32 flags;
++	__u64 stats[KVM_HV_CHILD_VSM_NR_STATS];	/* GET: out */
++	__u64 reserved[2];
++};
++
++#define KVM_HV_CHILD_VSM	_IOWR(KVMIO, 0xfa, struct kvm_hv_child_vsm)
++
+ #endif /* __LINUX_KVM_H */
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index 79ea7d7db907295faf4f3772f7b4a2d65a4e81e7..b01abedf2c1c0aeccab6f8bac69e3e6d697f0455 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -1290,6 +1290,7 @@ static struct kvm_plane *kvm_create_plane(struct kvm *kvm, unsigned plane_level)
+ 	xa_init(&plane->vcpu_array);
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ 	xa_init(&plane->mem_attrs);
++	xa_init(&plane->mem_attr_vtl);		/* 0050k K3 */
+ #endif
+ 
+ 	if (kvm_arch_plane_init(kvm, plane, plane_level))
+@@ -1322,6 +1323,7 @@ static void kvm_destroy_one_plane(struct kvm_plane *plane)
+ 
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ 	xa_destroy(&plane->mem_attrs);
++	xa_destroy(&plane->mem_attr_vtl);	/* 0050k K3 */
+ #endif
+ 	kvm_arch_plane_destroy(plane);
+ 	kvm_free_plane(plane);
+@@ -1468,6 +1470,7 @@ static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
+ 	rcuwait_init(&kvm->mn_memslots_update_rcuwait);
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ 	xa_init(&kvm->mem_attrs.array);
++	xa_init(&kvm->mem_attrs.host);		/* 0050k K3 */
+ 	spin_lock_init(&kvm->prot_dirty.lock);
+ 	kvm->mem_attrs.generation = 0;
+ #endif
+@@ -1667,6 +1670,7 @@ static void kvm_destroy_vm(struct kvm *kvm)
+ 	cleanup_srcu_struct(&kvm->srcu);
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ 	xa_destroy(&kvm->mem_attrs.array);
++	xa_destroy(&kvm->mem_attrs.host);	/* 0050k K3 */
+ 	bitmap_free(kvm->prot_dirty.bitmap);
+ 	kvm_attr_fence_free(kvm);
+ #endif
+@@ -3106,6 +3110,166 @@ static int __kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 					  gfn_t end, unsigned long attributes,
+ 					  bool fast_paths, bool *need_sync);
+ 
++/* ---- agent-cvsm 0050k (K3): HOST / VTL attribute layers ------------------ */
++
++#define KVM_ATTR_LAYER_BITS	(KVM_MEMORY_ATTRIBUTE_PROT | KVM_MEMORY_ATTRIBUTE_SSS)
++
++static unsigned long kvm_attr_xa(struct xarray *xa, gfn_t gfn)
++{
++	return xa_to_value(xa_load(xa, gfn));
++}
++
++/* Effective value of @gfn on @plane: HOST | VTL, other bits kept. */
++static unsigned long kvm_attr_layer_eff(struct kvm_plane *plane, gfn_t gfn)
++{
++	struct kvm *kvm = plane->kvm;
++	unsigned long cur = kvm_attr_xa(kvm_plane_mem_attr_array(plane), gfn);
++
++	return (cur & ~KVM_ATTR_LAYER_BITS) |
++	       kvm_attr_xa(&kvm->mem_attrs.host, gfn) |
++	       kvm_attr_xa(&plane->mem_attr_vtl, gfn);
++}
++
++/* Rewrite the effective attributes of [start, end) on @plane from its layers. */
++static int kvm_attr_layer_apply(struct kvm_plane *plane, gfn_t start, gfn_t end,
++				bool fast, bool *need_sync)
++{
++	gfn_t s = start, e;
++	unsigned long eff;
++	int r;
++
++	lockdep_assert_held(&plane->kvm->slots_lock);
++	while (s < end) {
++		eff = kvm_attr_layer_eff(plane, s);
++		for (e = s + 1; e < end && kvm_attr_layer_eff(plane, e) == eff; e++)
++			;
++		r = __kvm_plane_set_mem_attributes(plane, s, e, eff, fast,
++						   need_sync);
++		if (r)
++			return r;
++		s = e;
++		cond_resched();
++	}
++	return 0;
++}
++
++/* Store @attributes in one layer of [start, end) (reserved first: no partial). */
++static int kvm_attr_layer_store(struct xarray *xa, gfn_t start, gfn_t end,
++				unsigned long attributes)
++{
++	void *entry = attributes ? xa_mk_value(attributes) : NULL;
++	gfn_t i;
++	int r;
++
++	if (entry) {
++		for (i = start; i < end; i++) {
++			r = xa_reserve(xa, i, GFP_KERNEL_ACCOUNT);
++			if (r) {
++				while (i-- > start)
++					xa_release(xa, i);
++				return r;
++			}
++			cond_resched();
++		}
++	}
++	for (i = start; i < end; i++) {
++		r = xa_err(xa_store(xa, i, entry, GFP_KERNEL_ACCOUNT));
++		if (WARN_ON_ONCE(r))
++			return r;
++		cond_resched();
++	}
++	return 0;
++}
++
++/*
++ * Write one layer: @host -> the HOST layer, every plane recomputed; else
++ * @plane's VTL layer, that plane recomputed.  slots_lock held.
++ */
++static int kvm_attr_layer_set(struct kvm_plane *plane, gfn_t start, gfn_t end,
++			      unsigned long attributes, bool host, bool fast,
++			      bool *need_sync)
++{
++	struct kvm *kvm = plane->kvm;
++	int i, r;
++
++	lockdep_assert_held(&kvm->slots_lock);
++	if (attributes & ~(unsigned long)KVM_ATTR_LAYER_BITS)
++		return -EINVAL;
++	if (host && (attributes & KVM_MEMORY_ATTRIBUTE_SSS))
++		return -EINVAL;
++	r = kvm_attr_layer_store(host ? &kvm->mem_attrs.host :
++				 &plane->mem_attr_vtl, start, end, attributes);
++	if (r)
++		return r;
++	if (!host)
++		return kvm_attr_layer_apply(plane, start, end, fast, need_sync);
++	for (i = 0; i < KVM_MAX_PLANES; i++) {
++		if (!kvm->planes[i])
++			continue;
++		r = kvm_attr_layer_apply(kvm->planes[i], start, end, fast,
++					 need_sync);
++		if (r)
++			return r;
++	}
++	return 0;
++}
++
++/*
++ * KVM_HYPERV_VTL_PROT_HOST_LAYER: turn the layers on (only while no plane
++ * has attributes: the existing values could not be split), or check that
++ * a flags update keeps them (they never go off).
++ */
++int kvm_mem_attr_layers_enable(struct kvm *kvm, bool on)
++{
++	int i, r = 0;
++
++	mutex_lock(&kvm->slots_lock);
++	if (kvm->mem_attrs.layers) {
++		r = on ? 0 : -EBUSY;
++	} else if (on) {
++		for (i = 0; i < KVM_MAX_PLANES; i++)
++			if (kvm->planes[i] &&
++			    !xa_empty(kvm_plane_mem_attr_array(kvm->planes[i])))
++				r = -EBUSY;
++		if (!r)
++			WRITE_ONCE(kvm->mem_attrs.layers, true);
++	}
++	mutex_unlock(&kvm->slots_lock);
++	return r;
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_mem_attr_layers_enable);
++
++/* A plane created after the layers were enabled inherits the HOST layer. */
++static int kvm_attr_layers_plane_created(struct kvm *kvm, unsigned int id)
++{
++	struct kvm_plane *plane;
++	unsigned long index = 0;
++	bool sync = false;
++	void *entry;
++	int r = 0;
++
++	if (!READ_ONCE(kvm->mem_attrs.layers) || id >= KVM_MAX_PLANES)
++		return 0;
++	/* kvm->lock nests outside slots_lock: read the pointer first */
++	scoped_guard(mutex, &kvm->lock)
++		plane = kvm->planes[id];
++	mutex_lock(&kvm->slots_lock);
++	while (plane && !r &&
++	       (entry = xa_find(&kvm->mem_attrs.host, &index, ULONG_MAX,
++				XA_PRESENT))) {
++		gfn_t end;
++
++		for (end = index + 1; xa_load(&kvm->mem_attrs.host, end); end++)
++			;
++		r = kvm_attr_layer_apply(plane, index, end, false, &sync);
++		index = end;
++	}
++	mutex_unlock(&kvm->slots_lock);
++	if (sync)
++		synchronize_srcu_expedited(&kvm->srcu);
++	return r;
++}
++
+ /*
+  * Set @attributes for the gfn range [@start, @end).  @fast (0028b,
+  * KVM_SET_MEMORY_ATTRIBUTES_FAST): skip unchanged ranges, and let pure
+@@ -3114,15 +3278,21 @@ static int __kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+  */
+ static int kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 					gfn_t end, unsigned long attributes,
+-					bool fast)
++					bool fast, bool host)
+ {
+ 	struct kvm *kvm = plane->kvm;
+ 	bool sync = false;
+ 	int r;
+ 
+ 	mutex_lock(&kvm->slots_lock);
+-	r = __kvm_plane_set_mem_attributes(plane, start, end, attributes,
+-					   fast, &sync);
++	if (kvm->mem_attrs.layers)			/* 0050k K3 */
++		r = kvm_attr_layer_set(plane, start, end, attributes, host,
++				       fast, &sync);
++	else if (host)
++		r = -EINVAL;
++	else
++		r = __kvm_plane_set_mem_attributes(plane, start, end, attributes,
++						   fast, &sync);
+ 	mutex_unlock(&kvm->slots_lock);
+ 	if (sync)
+ 		synchronize_srcu_expedited(&kvm->srcu);
+@@ -3151,6 +3321,10 @@ int kvm_plane_set_mem_attributes_locked(struct kvm_plane *plane, gfn_t start,
+ 	    (attributes & ~(unsigned long)KVM_MEMORY_ATTRIBUTE_PROT))
+ 		return -EINVAL;
+ 
++	/* 0050k K3: in-kernel writers (0x0c, deferred flush) are VTL layer */
++	if (plane->kvm->mem_attrs.layers)
++		return kvm_attr_layer_set(plane, start, end, attributes, false,
++					  true, need_sync);
+ 	return __kvm_plane_set_mem_attributes(plane, start, end, attributes,
+ 					      true, need_sync);
+ }
+@@ -3169,6 +3343,10 @@ int kvm_plane_clear_prot_attributes_locked(struct kvm_plane *plane,
+ 
+ 	lockdep_assert_held(&plane->kvm->slots_lock);
+ 
++	/* 0050k K3: OP_RESET clears the VTL layer only */
++	if (plane->kvm->mem_attrs.layers)
++		attr_array = &plane->mem_attr_vtl;
++
+ 	while ((entry = xa_find(attr_array, &index, ULONG_MAX, XA_PRESENT))) {
+ 		unsigned long val;
+ 		gfn_t end;
+@@ -3181,7 +3359,12 @@ int kvm_plane_clear_prot_attributes_locked(struct kvm_plane *plane,
+ 		val = xa_to_value(entry);
+ 		for (end = index + 1; xa_load(attr_array, end) == entry; end++)
+ 			;
+-		r = __kvm_plane_set_mem_attributes(plane, index, end,
++		if (plane->kvm->mem_attrs.layers)
++			r = kvm_attr_layer_set(plane, index, end,
++				val & ~(unsigned long)KVM_MEMORY_ATTRIBUTE_PROT,
++				false, true, need_sync);
++		else
++			r = __kvm_plane_set_mem_attributes(plane, index, end,
+ 				val & ~(unsigned long)KVM_MEMORY_ATTRIBUTE_PROT,
+ 				true, need_sync);
+ 		if (r)
+@@ -3506,7 +3689,11 @@ static int kvm_vm_ioctl_set_mem_attributes(struct kvm_plane *plane,
+ 	struct kvm *kvm = plane->kvm;
+ 	gfn_t start, end;
+ 
+-	if (attrs->flags & ~KVM_SET_MEMORY_ATTRIBUTES_FAST)
++	if (attrs->flags & ~(KVM_SET_MEMORY_ATTRIBUTES_FAST |
++			     KVM_SET_MEMORY_ATTRIBUTES_HOST))
++		return -EINVAL;
++	/* 0050k K3: the HOST layer is written through the VM fd only */
++	if ((attrs->flags & KVM_SET_MEMORY_ATTRIBUTES_HOST) && plane->level)
+ 		return -EINVAL;
+ 	if (!kvm_mem_attributes_valid(kvm, attrs->attributes))
+ 		return -EINVAL;
+@@ -3532,7 +3719,9 @@ static int kvm_vm_ioctl_set_mem_attributes(struct kvm_plane *plane,
+ 	return kvm_plane_set_mem_attributes(plane, start, end,
+ 					    attrs->attributes,
+ 					    attrs->flags &
+-					    KVM_SET_MEMORY_ATTRIBUTES_FAST);
++					    KVM_SET_MEMORY_ATTRIBUTES_FAST,
++					    attrs->flags &
++					    KVM_SET_MEMORY_ATTRIBUTES_HOST);
+ }
+ #endif /* CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES */
+ 
+@@ -4168,8 +4357,8 @@ static int __kvm_read_guest_page(struct kvm_plane *plane,
+ 		return -EFAULT;
+ 
+ 	if (unlikely(kvm_slot_hv_indirect(slot)))
+-		return kvm_arch_hv_indirect_read(slot, gfn, data, offset, len,
+-						 false);
++		return kvm_arch_hv_indirect_read(slot, plane, gfn, data, offset,
++						 len, false, attr);
+ 
+ 	addr = gfn_to_hva_memslot_prot(slot, gfn, NULL);
+ 	if (kvm_is_error_hva(addr))
+@@ -4272,8 +4461,9 @@ static int __kvm_read_guest_atomic(struct kvm_plane *plane,
+ 		return -EFAULT;
+ 
+ 	if (unlikely(kvm_slot_hv_indirect(slot)))
+-		return kvm_arch_hv_indirect_read(slot, gfn, data, offset, len,
+-						 true);
++		return kvm_arch_hv_indirect_read(slot, plane, gfn, data, offset,
++						 len, true,
++						 KVM_MEMORY_ATTRIBUTE_NR);
+ 
+ 	addr = gfn_to_hva_memslot_prot(slot, gfn, NULL);
+ 	if (kvm_is_error_hva(addr))
+@@ -4314,7 +4504,8 @@ static int __kvm_write_guest_page(struct kvm_plane *plane, struct kvm *kvm,
+ 		return -EFAULT;
+ 
+ 	if (unlikely(kvm_slot_hv_indirect(memslot))) {
+-		r = kvm_arch_hv_indirect_write(memslot, gfn, data, offset, len);
++		r = kvm_arch_hv_indirect_write(memslot, plane, gfn, data,
++					       offset, len);
+ 		if (!r)
+ 			mark_page_dirty_in_slot(kvm, memslot, gfn);
+ 		return r;
+@@ -7003,6 +7194,12 @@ static long kvm_vm_ioctl(struct file *filp,
+ 	}
+ 	case KVM_CREATE_PLANE:
+ 		r = kvm_vm_ioctl_create_plane(kvm, arg);
++#ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
++		/* 0050k K3: on failure the plane exists without HOST: report */
++		if (r >= 0 && kvm_attr_layers_plane_created(kvm, arg))
++			pr_warn_ratelimited("kvm: plane %lu: HOST attribute layer not inherited\n",
++					    arg);
++#endif
+ 		break;
+ 	case KVM_CREATE_VCPU:
+ #ifdef CONFIG_HAVE_KVM_MSI
+@@ -7362,15 +7559,16 @@ unsigned long __weak kvm_arch_hv_indirect_hva(const struct kvm_memory_slot *slot
+ }
+ 
+ int __weak kvm_arch_hv_indirect_read(const struct kvm_memory_slot *slot,
+-				     gfn_t gfn, void *data, int offset,
+-				     int len, bool atomic)
++				     struct kvm_plane *plane, gfn_t gfn,
++				     void *data, int offset, int len,
++				     bool atomic, unsigned long deny)
+ {
+ 	return -EFAULT;
+ }
+ 
+ int __weak kvm_arch_hv_indirect_write(const struct kvm_memory_slot *slot,
+-				      gfn_t gfn, const void *data, int offset,
+-				      int len)
++				      struct kvm_plane *plane, gfn_t gfn,
++				      const void *data, int offset, int len)
+ {
+ 	return -EFAULT;
+ }

@@ -1,0 +1,209 @@
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index 2f17abd02ad07aa3370da3c7112482b9a236c2e7..02aef5098bc7578c7a41ac22b624250b3232acb8 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -1091,6 +1091,12 @@ struct kvm {
+ 		struct xarray array;
+ 		u64 generation;
+ 	} mem_attrs;
++	/* agent-kdp: plane-0 attribute change log, 1 bit per 512 gfns */
++	struct {
++		spinlock_t lock;
++		unsigned long *bitmap;
++		unsigned long nbits;
++	} prot_dirty;
+ 	/*
+ 	 * Attribute fence: host-side accesses to guest memory that are gated
+ 	 * by a memory attribute check run inside kvm_attr_fence_enter/exit;
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index bc5edc15b80e57e8a49aea0b90fc4f063eb3827b..e0d119839f6009796303c72743faa9b94f459053 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1893,6 +1893,28 @@ struct kvm_hyperv_tlb_flush_inhibit {
+ /* Available with KVM_CAP_HYPERV_VTL_PROT */
+ #define KVM_HYPERV_VTL_PROT	_IOW(KVMIO,  0xd7, struct kvm_hyperv_vtl_prot)
+ 
++/*
++ * agent-kdp: read a plane's memory attributes (KVM_MEMORY_ATTRIBUTE_* low
++ * byte, one __u8 per gfn) and/or fetch-and-clear a change log of plane 0
++ * with one bit per 2 MiB (512 gfns).  The first DIRTY query enables the log
++ * and reports every chunk dirty.  Lets the VMM keep device DMA (VFIO/IOMMU)
++ * in line with VTL protections that are applied in-kernel.
++ */
++#define KVM_PLANE_PROT_Q_ATTRS	(1u << 0)
++#define KVM_PLANE_PROT_Q_DIRTY	(1u << 1)
++#define KVM_PLANE_PROT_CHUNK_SHIFT	9	/* gfns per dirty bit = 512 */
++struct kvm_plane_prot_query {
++	__u32 plane;
++	__u32 flags;
++	__u64 gfn;		/* ATTRS: first gfn */
++	__u64 npages;		/* ATTRS: number of gfns */
++	__u64 attrs;		/* ATTRS: user pointer, __u8[npages] */
++	__u64 dirty;		/* DIRTY: user pointer, bitmap of dirty_nbits */
++	__u64 dirty_nbits;	/* DIRTY: bits (chunks) in the bitmap */
++	__u64 generation;	/* out: mem_attrs generation */
++};
++#define KVM_GET_PLANE_PROT	_IOWR(KVMIO, 0xd8, struct kvm_plane_prot_query)
++
+ struct kvm_hyperv_vtl_prot {
+ 	__u32 op;
+ /*
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index 3a26d07477b68ce1adf8e7e13e6448ab80d789a6..39acfa0e83e666f6557f4d1d1a00f373ea1d2f56 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -1456,6 +1456,7 @@ static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
+ 	rcuwait_init(&kvm->mn_memslots_update_rcuwait);
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ 	xa_init(&kvm->mem_attrs.array);
++	spin_lock_init(&kvm->prot_dirty.lock);
+ 	kvm->mem_attrs.generation = 0;
+ #endif
+ 
+@@ -1654,6 +1655,7 @@ static void kvm_destroy_vm(struct kvm *kvm)
+ 	cleanup_srcu_struct(&kvm->srcu);
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ 	xa_destroy(&kvm->mem_attrs.array);
++	bitmap_free(kvm->prot_dirty.bitmap);
+ 	kvm_attr_fence_free(kvm);
+ #endif
+ 	kvm_destroy_planes(kvm);
+@@ -3144,6 +3146,110 @@ int kvm_plane_clear_prot_attributes_locked(struct kvm_plane *plane,
+ 	return 0;
+ }
+ 
++static void kvm_prot_dirty_mark(struct kvm *kvm, gfn_t start, gfn_t end)
++{
++	unsigned long first = start >> KVM_PLANE_PROT_CHUNK_SHIFT;
++	unsigned long last = (end - 1) >> KVM_PLANE_PROT_CHUNK_SHIFT;
++
++	if (end <= start || !READ_ONCE(kvm->prot_dirty.bitmap))
++		return;
++	spin_lock(&kvm->prot_dirty.lock);
++	if (kvm->prot_dirty.bitmap && first < kvm->prot_dirty.nbits)
++		bitmap_set(kvm->prot_dirty.bitmap, first,
++			   min(last + 1, kvm->prot_dirty.nbits) - first);
++	spin_unlock(&kvm->prot_dirty.lock);
++}
++
++#define KVM_PLANE_PROT_MAX_NBITS	(1ul << 22)	/* 8 TiB of guest */
++#define KVM_PLANE_PROT_MAX_PAGES	(1ul << 24)
++
++static int kvm_vm_ioctl_get_plane_prot(struct kvm *kvm,
++				       struct kvm_plane_prot_query *q)
++{
++	int r = 0;
++
++	if (q->flags & ~(KVM_PLANE_PROT_Q_ATTRS | KVM_PLANE_PROT_Q_DIRTY) ||
++	    q->plane >= KVM_MAX_PLANES)
++		return -EINVAL;
++
++	if (q->flags & KVM_PLANE_PROT_Q_DIRTY) {
++		unsigned long nbits = q->dirty_nbits;
++		unsigned long *snap, *fresh = NULL;
++
++		if (!nbits || nbits > KVM_PLANE_PROT_MAX_NBITS || q->plane)
++			return -EINVAL;
++		snap = bitmap_zalloc(nbits, GFP_KERNEL_ACCOUNT);
++		if (!snap)
++			return -ENOMEM;
++		if (!READ_ONCE(kvm->prot_dirty.bitmap)) {
++			fresh = bitmap_zalloc(nbits, GFP_KERNEL_ACCOUNT);
++			if (!fresh) {
++				bitmap_free(snap);
++				return -ENOMEM;
++			}
++		}
++		spin_lock(&kvm->prot_dirty.lock);
++		if (!kvm->prot_dirty.bitmap) {
++			/* first query: start logging, report everything */
++			kvm->prot_dirty.bitmap = fresh;
++			kvm->prot_dirty.nbits = nbits;
++			fresh = NULL;
++			bitmap_fill(snap, nbits);
++		} else {
++			bitmap_copy(snap, kvm->prot_dirty.bitmap,
++				    min(nbits, kvm->prot_dirty.nbits));
++			bitmap_zero(kvm->prot_dirty.bitmap,
++				    kvm->prot_dirty.nbits);
++		}
++		spin_unlock(&kvm->prot_dirty.lock);
++		bitmap_free(fresh);
++		if (copy_to_user(u64_to_user_ptr(q->dirty), snap,
++				 BITS_TO_LONGS(nbits) * sizeof(long)))
++			r = -EFAULT;
++		bitmap_free(snap);
++		if (r)
++			return r;
++	}
++
++	if (q->flags & KVM_PLANE_PROT_Q_ATTRS) {
++		struct kvm_plane *plane = kvm->planes[q->plane];
++		u8 __user *out = u64_to_user_ptr(q->attrs);
++		u8 *buf;
++		u64 done = 0;
++
++		if (!plane || !q->npages || q->npages > KVM_PLANE_PROT_MAX_PAGES)
++			return -EINVAL;
++		buf = kvmalloc(PAGE_SIZE, GFP_KERNEL_ACCOUNT);
++		if (!buf)
++			return -ENOMEM;
++		while (done < q->npages) {
++			unsigned long n = min_t(u64, PAGE_SIZE, q->npages - done);
++			unsigned long index = q->gfn + done;
++			unsigned long last = index + n - 1;
++			void *entry;
++
++			memset(buf, 0, n);
++			rcu_read_lock();
++			xa_for_each_range(kvm_plane_mem_attr_array(plane), index,
++					  entry, q->gfn + done, last) {
++				if (xa_is_value(entry))
++					buf[index - (q->gfn + done)] =
++						xa_to_value(entry) & 0xff;
++			}
++			rcu_read_unlock();
++			if (copy_to_user(out + done, buf, n)) {
++				r = -EFAULT;
++				break;
++			}
++			done += n;
++			cond_resched();
++		}
++		kvfree(buf);
++	}
++	q->generation = smp_load_acquire(&kvm->mem_attrs.generation);
++	return r;
++}
++
+ static int __kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 					  gfn_t end, unsigned long attributes,
+ 					  bool fast_paths, bool *need_sync)
+@@ -3239,6 +3345,9 @@ reserve:
+ 	smp_store_release(&kvm->mem_attrs.generation,
+ 			  kvm->mem_attrs.generation + 1);
+ 
++	if (!plane->level)
++		kvm_prot_dirty_mark(kvm, start, end);
++
+ 	if (found_memslot) {
+ 		/*
+ 		 * The post-set handler differs by plane: hugepage
+@@ -6900,6 +7009,17 @@ static long kvm_vm_ioctl(struct file *filp,
+ 		r = kvm_vm_ioctl_set_mem_attributes(kvm->planes[0], &attrs);
+ 		break;
+ 	}
++	case KVM_GET_PLANE_PROT: {
++		struct kvm_plane_prot_query q;
++
++		r = -EFAULT;
++		if (copy_from_user(&q, argp, sizeof(q)))
++			goto out;
++		r = kvm_vm_ioctl_get_plane_prot(kvm, &q);
++		if (!r && copy_to_user(argp, &q, sizeof(q)))
++			r = -EFAULT;
++		break;
++	}
+ #endif /* CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES */
+ 	case KVM_CREATE_DEVICE: {
+ 		struct kvm_create_device cd;

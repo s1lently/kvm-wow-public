@@ -1,0 +1,676 @@
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 09b31da4da8564349f03ceff99952451057b89cf..df3de7af3d508150ab216b0f1cdc08eff7e97980 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1097,6 +1097,8 @@ struct kvm_vcpu_arch {
+ 	struct x86_emulate_ctxt *emulate_ctxt;
+ 	bool emulate_regs_need_sync_to_vcpu;
+ 	bool emulate_regs_need_sync_from_vcpu;
++	/* agent-ud 0140k: an emulated access hit a VTL protection */
++	bool emul_vtl_fault;
+ 	int (*complete_userspace_io)(struct kvm_vcpu *vcpu);
+ 	unsigned long cui_linear_rip;
+ 	int cui_rdmsr_imm_reg;
+@@ -1672,6 +1674,11 @@ struct kvm_arch {
+ 	bool has_protected_eoi;
+ 	bool pre_fault_allowed;
+ 	bool hcall_fault_exit;
++	/* agent-ud 0141k: KVM_CAP_X86_HV_CONFORM (set once) */
++	u64 hv_conform;
++	u64 hv_conform_tag;
++	unsigned long *string_io_allow;
++	unsigned long *string_io_seen;
+ 	struct hlist_head *mmu_page_hash;
+ 	struct list_head active_mmu_pages;
+ 	struct kvm_possible_nx_huge_pages possible_nx_huge_pages[KVM_NR_MMU_TYPES];
+@@ -2524,6 +2531,8 @@ int kvm_handle_invalid_op(struct kvm_vcpu *vcpu);
+ int kvm_emulate_monitor(struct kvm_vcpu *vcpu);
+ 
+ int kvm_fast_pio(struct kvm_vcpu *vcpu, int size, unsigned short port, int in);
++bool kvm_string_io_refused(struct kvm_vcpu *vcpu, unsigned short port,
++			   bool in, int size);
+ int kvm_emulate_cpuid(struct kvm_vcpu *vcpu);
+ int kvm_emulate_halt(struct kvm_vcpu *vcpu);
+ int kvm_emulate_halt_noskip(struct kvm_vcpu *vcpu);
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index 63cd3a233af9dafd8e3694618b482621c0480d2d..700318921954bcad741b6596400c854ed095dbe6 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -2452,7 +2452,7 @@ struct kvm_hv_hcall {
+ };
+ 
+ 
+-static int kvm_hv_get_hc_data(struct kvm *kvm, struct kvm_hv_hcall *hc,
++static int kvm_hv_get_hc_data(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc,
+ 			      u16 orig_cnt, u16 cnt_cap, u64 *data)
+ {
+ 	/*
+@@ -2481,24 +2481,25 @@ static int kvm_hv_get_hc_data(struct kvm *kvm, struct kvm_hv_hcall *hc,
+ 		return 0;
+ 	}
+ 
+-	return kvm_read_guest(kvm, hc->ingpa + hc->data_offset, data,
+-			      cnt * sizeof(*data));
++	/* agent-ud 0141k: with the calling VTL's (plane's) protections */
++	return kvm_vcpu_read_guest(vcpu, hc->ingpa + hc->data_offset, data,
++				   cnt * sizeof(*data));
+ }
+ 
+-static u64 kvm_get_sparse_vp_set(struct kvm *kvm, struct kvm_hv_hcall *hc,
++static u64 kvm_get_sparse_vp_set(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc,
+ 				 u64 *sparse_banks)
+ {
+ 	if (hc->var_cnt > HV_MAX_SPARSE_VCPU_BANKS)
+ 		return -EINVAL;
+ 
+ 	/* Cap var_cnt to ignore banks that cannot contain a legal VP index. */
+-	return kvm_hv_get_hc_data(kvm, hc, hc->var_cnt, KVM_HV_MAX_SPARSE_VCPU_SET_BITS,
++	return kvm_hv_get_hc_data(vcpu, hc, hc->var_cnt, KVM_HV_MAX_SPARSE_VCPU_SET_BITS,
+ 				  sparse_banks);
+ }
+ 
+-static int kvm_hv_get_tlb_flush_entries(struct kvm *kvm, struct kvm_hv_hcall *hc, u64 entries[])
++static int kvm_hv_get_tlb_flush_entries(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc, u64 entries[])
+ {
+-	return kvm_hv_get_hc_data(kvm, hc, hc->rep_cnt, hc->rep_cnt, entries);
++	return kvm_hv_get_hc_data(vcpu, hc, hc->rep_cnt, hc->rep_cnt, entries);
+ }
+ 
+ static void hv_tlb_flush_enqueue(struct kvm_vcpu *vcpu,
+@@ -2710,7 +2711,7 @@ static s64 kvm_hv_flush_tlb(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc)
+ 			flush.processor_mask = sse128_lo(hc->xmm[0]);
+ 			hc->consumed_xmm_halves = 1;
+ 		} else {
+-			if (unlikely(kvm_read_guest(kvm, hc->ingpa,
++			if (unlikely(kvm_vcpu_read_guest(vcpu, hc->ingpa,
+ 						    &flush, sizeof(flush))))
+ 				return HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 			hc->data_offset = sizeof(flush);
+@@ -2740,7 +2741,7 @@ static s64 kvm_hv_flush_tlb(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc)
+ 			       &hc->xmm[0], sizeof(hc->xmm[0]));
+ 			hc->consumed_xmm_halves = 2;
+ 		} else {
+-			if (unlikely(kvm_read_guest(kvm, hc->ingpa, &flush_ex,
++			if (unlikely(kvm_vcpu_read_guest(vcpu, hc->ingpa, &flush_ex,
+ 						    sizeof(flush_ex))))
+ 				return HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 			hc->data_offset = sizeof(flush_ex);
+@@ -2762,7 +2763,7 @@ static s64 kvm_hv_flush_tlb(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc)
+ 			if (!hc->var_cnt)
+ 				goto ret_success;
+ 
+-			if (kvm_get_sparse_vp_set(kvm, hc, sparse_banks))
++			if (kvm_get_sparse_vp_set(vcpu, hc, sparse_banks))
+ 				return HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 		}
+ 
+@@ -2784,7 +2785,7 @@ static s64 kvm_hv_flush_tlb(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc)
+ 	    hc->rep_cnt > ARRAY_SIZE(__tlb_flush_entries)) {
+ 		tlb_flush_entries = NULL;
+ 	} else {
+-		if (kvm_hv_get_tlb_flush_entries(kvm, hc, __tlb_flush_entries))
++		if (kvm_hv_get_tlb_flush_entries(vcpu, hc, __tlb_flush_entries))
+ 			return HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 		tlb_flush_entries = __tlb_flush_entries;
+ 	}
+@@ -2946,7 +2947,7 @@ static int kvm_hv_send_ipi(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc)
+ 
+ 	if (hc->code == HVCALL_SEND_IPI) {
+ 		if (!hc->fast) {
+-			if (unlikely(kvm_read_guest(kvm, hc->ingpa, &send_ipi,
++			if (unlikely(kvm_vcpu_read_guest(vcpu, hc->ingpa, &send_ipi,
+ 						    sizeof(send_ipi))))
+ 				return HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 			sparse_banks[0] = send_ipi.cpu_mask;
+@@ -2976,7 +2977,7 @@ static int kvm_hv_send_ipi(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc)
+ 		trace_kvm_hv_send_ipi(vector, sparse_banks[0]);
+ 	} else {
+ 		if (!hc->fast) {
+-			if (unlikely(kvm_read_guest(kvm, hc->ingpa, &send_ipi_ex,
++			if (unlikely(kvm_vcpu_read_guest(vcpu, hc->ingpa, &send_ipi_ex,
+ 						    sizeof(send_ipi_ex))))
+ 				return HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 			in_vtl = send_ipi_ex.in_vtl.as_uint8;
+@@ -3014,7 +3015,7 @@ static int kvm_hv_send_ipi(struct kvm_vcpu *vcpu, struct kvm_hv_hcall *hc)
+ 		else
+ 			hc->consumed_xmm_halves = 1;
+ 
+-		if (kvm_get_sparse_vp_set(kvm, hc, sparse_banks))
++		if (kvm_get_sparse_vp_set(vcpu, hc, sparse_banks))
+ 			return HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 	}
+ 
+diff --git a/arch/x86/kvm/kvm_emulate.h b/arch/x86/kvm/kvm_emulate.h
+index b11a8857a97c10a12b66b694090268bf5aa2bbc8..3dc629807cb8832f6e078957103ea6c74f92af44 100644
+--- a/arch/x86/kvm/kvm_emulate.h
++++ b/arch/x86/kvm/kvm_emulate.h
+@@ -36,6 +36,8 @@ struct x86_exception {
+ 	u8 async_page_fault;
+ 	unsigned long exit_qualification;
+ #define KVM_X86_UNMAPPED_PTE_GPA	BIT(0)
++/* agent-ud 0141k: the walk stopped at a paging structure VTL-protected NR */
++#define KVM_X86_PLANE_PROT_PTE_GPA	BIT(1)
+ 	u16 flags;
+ };
+ 
+diff --git a/arch/x86/kvm/mmu/paging_tmpl.h b/arch/x86/kvm/mmu/paging_tmpl.h
+index 56063ecf8d49bc03fc9f3900cad82a8ced9bff47..269259b4c4c4e572eba98eb9e47d0f673c551c35 100644
+--- a/arch/x86/kvm/mmu/paging_tmpl.h
++++ b/arch/x86/kvm/mmu/paging_tmpl.h
+@@ -478,6 +478,8 @@ retry_walk:
+ 		if (!kvm_vcpu_mem_attributes_may_read_gfn(vcpu, gpa_to_gfn(real_gpa))) {
+ 			walker->memory_attributes_fault = true;
+ 			walker->gfn = gpa_to_gfn(real_gpa);
++			/* agent-ud 0141k: the emulator reports it as an EPT fault */
++			walker->fault.flags |= KVM_X86_PLANE_PROT_PTE_GPA;
+ 			goto error;
+ 		}
+ 
+diff --git a/arch/x86/kvm/svm/svm.c b/arch/x86/kvm/svm/svm.c
+index 46ab1f8e330f6310c0c234568065038d21fcea88..53175f8a261058ca8f8a2c157742030c0ea1721c 100644
+--- a/arch/x86/kvm/svm/svm.c
++++ b/arch/x86/kvm/svm/svm.c
+@@ -2254,8 +2254,10 @@ static int io_interception(struct kvm_vcpu *vcpu)
+ 	if (string) {
+ 		if (is_sev_es_guest(vcpu))
+ 			return sev_es_string_io(svm, size, port, in);
+-		else
+-			return kvm_emulate_instruction(vcpu, 0);
++		/* agent-ud 0141k: string I/O only to allowed ports */
++		if (kvm_string_io_refused(vcpu, port, in, size))
++			return 1;
++		return kvm_emulate_instruction(vcpu, 0);
+ 	}
+ 
+ 	svm->next_rip = svm->vmcb->control.exit_info_2;
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index 11baf01f911d5c8c006bee7232f5893bef7c8b16..636ba8ca0810952250de0893532dd84d42291637 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -5735,13 +5735,17 @@ static int handle_io(struct kvm_vcpu *vcpu)
+ 
+ 	++vcpu->stat.io_exits;
+ 
+-	if (string)
+-		return kvm_emulate_instruction(vcpu, 0);
+-
+ 	port = exit_qualification >> 16;
+ 	size = (exit_qualification & 7) + 1;
+ 	in = (exit_qualification & 8) != 0;
+ 
++	if (string) {
++		/* agent-ud 0141k: string I/O only to allowed ports */
++		if (kvm_string_io_refused(vcpu, port, in, size))
++			return 1;
++		return kvm_emulate_instruction(vcpu, 0);
++	}
++
+ 	return kvm_fast_pio(vcpu, size, port, in);
+ }
+ 
+@@ -6202,7 +6206,14 @@ static int handle_ept_violation(struct kvm_vcpu *vcpu)
+ 	     (KVM_MEMORY_EXIT_FLAG_PLANE_PROT |
+ 	      KVM_MEMORY_EXIT_FLAG_HV_UNMAPPED |
+ 	      KVM_MEMORY_EXIT_FLAG_HV_GPA_INTERCEPT |
+-	      KVM_MEMORY_EXIT_FLAG_HV_ATTR))) {
++	      KVM_MEMORY_EXIT_FLAG_HV_ATTR)) &&
++	    /*
++	     * agent-ud 0140k: the fault of an instruction emulated for this
++	     * violation (its other operand) already carries its own GVA and
++	     * instruction; this exit's linear address is the MMIO operand's.
++	     */
++	    !(vcpu->run->memory_fault.flags &
++	      (KVM_MEMORY_EXIT_FLAG_GVA_VALID | KVM_MEMORY_EXIT_FLAG_INSN_VALID))) {
+ 		unsigned int len;
+ 
+ 		if (exit_qualification & EPT_VIOLATION_GVA_IS_VALID) {
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 02b0d1aab570f4c0489b2bb3716b8e0735b8297a..7c6eddac54c653689910f557d8163a0921a67905 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -209,6 +209,21 @@ module_param(mitigate_smt_rsb, bool, 0444);
+ static bool __read_mostly vsm_plane0_apicv;
+ module_param(vsm_plane0_apicv, bool, 0644);
+ 
++/*
++ * agent-ud 0140k: an instruction KVM emulates (string I/O, the RAM operand
++ * of an instruction emulated for MMIO, emulator_cmpxchg_emulated()'s
++ * fallback, emulated descriptor-table and FXSAVE stores ...) that touches a
++ * gfn whose VTL protections (the vCPU's plane's memory attributes) deny the
++ * access gets what the same access gets from hardware: a
++ * KVM_EXIT_MEMORY_FAULT with KVM_MEMORY_EXIT_FLAG_PLANE_PROT, the
++ * instruction not retired.  Before, kvm_vcpu_{read,write}_guest() refused
++ * the copy and emulator_read_write_onepage() took the refusal for emulated
++ * MMIO: KVM_EXIT_MMIO, and the VMM read or wrote the RAM page itself, past
++ * VTL1's protection (VTL0 read and wrote VTL1-only pages).  Off: 0.
++ */
++static bool __read_mostly emul_vtl_fault = true;
++module_param(emul_vtl_fault, bool, 0644);
++
+ /*
+  * Hyper-V SynIC: with APICv active, intercept the EOI of a SINT vector only
+  * when KVM has something to do on it (GSI ack notifier, or a message-mode
+@@ -5257,6 +5272,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 	case KVM_CAP_PMU_CAPABILITY:
+ 		r = enable_pmu ? KVM_CAP_PMU_VALID_MASK : 0;
+ 		break;
++	case KVM_CAP_X86_HV_CONFORM:			/* agent-ud 0141k */
++		r = KVM_X86_HV_CONFORM_ALL;
++		break;
+ 	case KVM_CAP_DISABLE_QUIRKS2:
+ 		r = kvm_caps.supported_quirks;
+ 		break;
+@@ -7260,6 +7278,83 @@ void kvm_arch_sync_dirty_log(struct kvm *kvm, struct kvm_memory_slot *memslot)
+ 		kvm_vcpu_kick(vcpu);
+ }
+ 
++/*
++ * agent-ud 0141k: KVM_CAP_X86_HV_CONFORM.  Set once, before or while vCPUs
++ * run: the bitmaps are published before the flags and never freed before
++ * the VM.
++ */
++#define KVM_STRING_IO_BITMAP_BYTES	(65536 / 8)
++
++static int kvm_vm_enable_hv_conform(struct kvm *kvm, u64 flags, u64 uptr,
++				    u64 tag)
++{
++	unsigned long *allow = NULL, *seen = NULL;
++	int r = 0;
++
++	if (flags & ~KVM_X86_HV_CONFORM_ALL)
++		return -EINVAL;
++	if (flags & (KVM_X86_HV_CONFORM_STRING_IO_FILTER |
++		     KVM_X86_HV_CONFORM_STRING_IO_AUDIT)) {
++		allow = kvzalloc(KVM_STRING_IO_BITMAP_BYTES, GFP_KERNEL_ACCOUNT);
++		seen = kvzalloc(KVM_STRING_IO_BITMAP_BYTES, GFP_KERNEL_ACCOUNT);
++		if (!allow || !seen) {
++			r = -ENOMEM;
++			goto out;
++		}
++		if (uptr && copy_from_user(allow, u64_to_user_ptr(uptr),
++					   KVM_STRING_IO_BITMAP_BYTES)) {
++			r = -EFAULT;
++			goto out;
++		}
++	}
++	mutex_lock(&kvm->lock);
++	if (READ_ONCE(kvm->arch.hv_conform)) {
++		mutex_unlock(&kvm->lock);
++		r = -EBUSY;
++		goto out;
++	}
++	kvm->arch.string_io_allow = allow;
++	kvm->arch.string_io_seen = seen;
++	kvm->arch.hv_conform_tag = tag;
++	allow = seen = NULL;
++	/* the bitmaps before the flags (kvm_string_io_refused()) */
++	smp_store_release(&kvm->arch.hv_conform, flags | (1ULL << 63));
++	mutex_unlock(&kvm->lock);
++out:
++	kvfree(allow);
++	kvfree(seen);
++	return r;
++}
++
++/*
++ * agent-ud 0141k: a string I/O exit (INS/OUTS) to @port.  True: refused,
++ * #GP(0) queued at the instruction, nothing else done.
++ */
++bool kvm_string_io_refused(struct kvm_vcpu *vcpu, unsigned short port,
++			   bool in, int size)
++{
++	struct kvm *kvm = vcpu->kvm;
++	u64 f = smp_load_acquire(&kvm->arch.hv_conform);
++	bool refuse;
++
++	if (!(f & (KVM_X86_HV_CONFORM_STRING_IO_FILTER |
++		   KVM_X86_HV_CONFORM_STRING_IO_AUDIT)) || is_smm(vcpu) ||
++	    test_bit(port, kvm->arch.string_io_allow))
++		return false;
++	refuse = f & KVM_X86_HV_CONFORM_STRING_IO_FILTER;
++	if (!test_and_set_bit(port, kvm->arch.string_io_seen))
++		pr_info("kvm: pid %d VM 0x%llx vcpu %d plane %d: string I/O %s port 0x%x size %d at rip 0x%lx %s\n",
++			task_tgid_nr(current), kvm->arch.hv_conform_tag,
++			vcpu->vcpu_id, vcpu->plane_level,
++			in ? "in" : "out", port, size, kvm_rip_read(vcpu),
++			refuse ? "refused (#GP)" : "not on the allow-list (audit)");
++	if (!refuse)
++		return false;
++	kvm_inject_gp(vcpu, 0);
++	return true;
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_string_io_refused);
++
+ int kvm_vm_ioctl_enable_cap(struct kvm *kvm,
+ 			    struct kvm_enable_cap *cap)
+ {
+@@ -7576,6 +7671,10 @@ disable_exits_unlock:
+ 		kvm->arch.hcall_fault_exit = cap->args[0];
+ 		r = 0;
+ 		break;
++	case KVM_CAP_X86_HV_CONFORM:			/* agent-ud 0141k */
++		r = kvm_vm_enable_hv_conform(kvm, cap->args[0], cap->args[1],
++					     cap->args[2]);
++		break;
+ 	default:
+ 		r = -EINVAL;
+ 		break;
+@@ -8594,6 +8693,13 @@ out:
+ 	return r;
+ }
+ 
++/* 0141k: access kinds of emulator_vtl_check() */
++enum { EMUL_VTL_READ, EMUL_VTL_WRITE, EMUL_VTL_FETCH_K, EMUL_VTL_FETCH_U };
++static bool emulator_vtl_check(struct kvm_vcpu *vcpu, unsigned long addr,
++			       gpa_t gpa, int acc);
++static bool emulator_walk_vtl_fault(struct kvm_vcpu *vcpu,
++				    struct x86_exception *e, unsigned long addr);
++
+ /* used for instruction fetching */
+ static int kvm_fetch_guest_virt(struct x86_emulate_ctxt *ctxt,
+ 				gva_t addr, void *val, unsigned int bytes,
+@@ -8609,15 +8715,20 @@ static int kvm_fetch_guest_virt(struct x86_emulate_ctxt *ctxt,
+ 	gpa_t gpa = mmu->gva_to_gpa(vcpu, mmu, addr, access|PFERR_FETCH_MASK,
+ 				    PWALK_SET_ALL, exception, NULL);
+ 	if (unlikely(gpa == INVALID_GPA))
+-		return X86EMUL_PROPAGATE_FAULT;
++		return emulator_walk_vtl_fault(vcpu, exception, addr) ?
++		       X86EMUL_IO_NEEDED : X86EMUL_PROPAGATE_FAULT;	/* 0141k */
+ 
+ 	offset = addr & (PAGE_SIZE-1);
+ 	if (WARN_ON(offset + bytes > PAGE_SIZE))
+ 		bytes = (unsigned)PAGE_SIZE - offset;
+ 	ret = kvm_vcpu_fetch_guest_page(vcpu, gpa >> PAGE_SHIFT, val,
+ 					offset, bytes, access & PFERR_USER_MASK);
+-	if (unlikely(ret < 0))
++	if (unlikely(ret < 0)) {
++		/* 0141k: an execute protection: the EPT exec fault hardware takes */
++		emulator_vtl_check(vcpu, addr, gpa, (access & PFERR_USER_MASK) ?
++				   EMUL_VTL_FETCH_U : EMUL_VTL_FETCH_K);
+ 		return X86EMUL_IO_NEEDED;
++	}
+ 
+ 	return X86EMUL_CONTINUE;
+ }
+@@ -8640,6 +8751,120 @@ int kvm_read_guest_virt(struct kvm_vcpu *vcpu,
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_read_guest_virt);
+ 
++/*
++ * agent-ud 0140k: is the emulated access to @gpa (linear @addr) one the
++ * vCPU's VTL protections deny?  Then prepare the PLANE_PROT memory fault
++ * exit the MMU would have made and flag it for x86_emulate_instruction().
++ * Only for VMs whose planes are VTLs, outside SMM (VTL protections do not
++ * apply there), on a gfn with a memslot (attributes do not apply to MMIO),
++ * and never for a refusal by the parent's (HOST layer) view: those keep the
++ * emulated-MMIO path.  A Hyper-V child's indirect slots only with the
++ * HOST/VTL attribute layers, where plane 0's attributes are the child's own
++ * VTL protections.
++ */
++static bool emulator_vtl_attrs_deny(unsigned long attrs, int acc)
++{
++	switch (acc) {
++	case EMUL_VTL_READ:	return !kvm_mem_attributes_may_read(attrs);
++	case EMUL_VTL_WRITE:	return !kvm_mem_attributes_may_write(attrs);
++	case EMUL_VTL_FETCH_K:	return !kvm_mem_attributes_may_exec_kernel(attrs);
++	default:		return !kvm_mem_attributes_may_exec_user(attrs);
++	}
++}
++
++static bool emulator_vtl_check(struct kvm_vcpu *vcpu, unsigned long addr,
++			       gpa_t gpa, int acc)
++{
++	struct x86_emulate_ctxt *ctxt = vcpu->arch.emulate_ctxt;
++	struct kvm_run *run = vcpu->run;
++	struct kvm_memory_slot *slot;
++	gfn_t gfn = gpa_to_gfn(gpa);
++	unsigned long attrs, host;
++	long len;
++
++	if (!READ_ONCE(emul_vtl_fault) || !kvm_arch_planes_are_vtls(vcpu->kvm) ||
++	    is_smm(vcpu))
++		return false;
++	slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
++	if (!slot || (slot->flags & KVM_MEMSLOT_INVALID))
++		return false;
++	if (kvm_slot_hv_indirect(slot) &&
++	    !(kvm_hv_vsm_active(vcpu->kvm) &&
++	      READ_ONCE(vcpu->kvm->mem_attrs.layers)))
++		return false;
++	attrs = kvm_plane_get_memory_attributes(vcpu->plane, gfn);
++	if (!emulator_vtl_attrs_deny(attrs, acc))
++		return false;
++	host = kvm_mem_attr_host(vcpu->kvm, gfn);
++	if (host && emulator_vtl_attrs_deny(host, acc))
++		return false;
++
++	kvm_prepare_memory_fault_exit(vcpu, gpa & PAGE_MASK, PAGE_SIZE,
++				      acc == EMUL_VTL_WRITE,
++				      acc >= EMUL_VTL_FETCH_K, false);
++	run->memory_fault.flags |= KVM_MEMORY_EXIT_FLAG_PLANE_PROT |
++				   KVM_MEMORY_EXIT_FLAG_GVA_VALID;
++	run->memory_fault.gva = addr;
++	vcpu->arch.emul_vtl_fault = true;
++	/* 0141k: no instruction bytes for a fetch (none could be read) */
++	if (acc >= EMUL_VTL_FETCH_K)
++		return true;
++	len = (long)(ctxt->_eip - ctxt->eip);
++	len = min_t(long, len, ctxt->fetch.end - ctxt->fetch.data);
++	len = min_t(long, len, sizeof(run->memory_fault.insn_bytes));
++	if (len > 0) {
++		memcpy(run->memory_fault.insn_bytes, ctxt->fetch.data, len);
++		run->memory_fault.insn_len = len;
++		run->memory_fault.flags |= KVM_MEMORY_EXIT_FLAG_INSN_VALID;
++	}
++	return true;
++}
++
++static bool emulator_vtl_denied(struct kvm_vcpu *vcpu, unsigned long addr,
++				gpa_t gpa, bool write)
++{
++	return emulator_vtl_check(vcpu, addr, gpa,
++				  write ? EMUL_VTL_WRITE : EMUL_VTL_READ);
++}
++
++/*
++ * 0141k: the guest page-table walk for @addr stopped at a paging structure
++ * the vCPU's VTL protections make unreadable (paging_tmpl.h): hardware
++ * takes an EPT violation on the paging-structure access, not a #PF.
++ */
++static bool emulator_walk_vtl_fault(struct kvm_vcpu *vcpu,
++				    struct x86_exception *e, unsigned long addr)
++{
++	return e && (e->flags & KVM_X86_PLANE_PROT_PTE_GPA) &&
++	       emulator_vtl_check(vcpu, addr, e->gpa_page_fault, EMUL_VTL_READ);
++}
++
++/*
++ * 0140k: kvm_{read,write}_guest_virt_helper() gave up (X86EMUL_IO_NEEDED)
++ * on [addr, addr + bytes): a VTL protection of one of its pages?
++ */
++static bool emulator_std_vtl_denied(struct kvm_vcpu *vcpu, unsigned long addr,
++				    unsigned int bytes, u64 access, bool write)
++{
++	struct kvm_mmu *mmu = vcpu->arch.walk_mmu;
++	struct x86_exception e;
++
++	while (bytes) {
++		unsigned int now = min(bytes, (unsigned int)(PAGE_SIZE -
++							     offset_in_page(addr)));
++		gpa_t gpa = mmu->gva_to_gpa(vcpu, mmu, addr, access, 0, &e,
++					    NULL);
++
++		if (gpa == INVALID_GPA)
++			return false;
++		if (emulator_vtl_denied(vcpu, addr, gpa, write))
++			return true;
++		bytes -= now;
++		addr += now;
++	}
++	return false;
++}
++
+ static int emulator_read_std(struct x86_emulate_ctxt *ctxt,
+ 			     gva_t addr, void *val, unsigned int bytes,
+ 			     struct x86_exception *exception, bool system)
+@@ -8647,12 +8872,20 @@ static int emulator_read_std(struct x86_emulate_ctxt *ctxt,
+ 	struct kvm_vcpu *vcpu = emul_to_vcpu(ctxt);
+ 	u64 access = 0;
+ 
++	int r;
++
+ 	if (system)
+ 		access |= PFERR_IMPLICIT_ACCESS;
+ 	else if (kvm_x86_call(get_cpl)(vcpu) == 3)
+ 		access |= PFERR_USER_MASK;
+ 
+-	return kvm_read_guest_virt_helper(addr, val, bytes, vcpu, access, exception);
++	r = kvm_read_guest_virt_helper(addr, val, bytes, vcpu, access, exception);
++	if (r == X86EMUL_IO_NEEDED)		/* 0140k */
++		emulator_std_vtl_denied(vcpu, addr, bytes, access, false);
++	else if (r == X86EMUL_PROPAGATE_FAULT &&
++		 emulator_walk_vtl_fault(vcpu, exception, addr))	/* 0141k */
++		r = X86EMUL_IO_NEEDED;
++	return r;
+ }
+ 
+ static int kvm_write_guest_virt_helper(gva_t addr, void *val, unsigned int bytes,
+@@ -8692,14 +8925,21 @@ static int emulator_write_std(struct x86_emulate_ctxt *ctxt, gva_t addr, void *v
+ {
+ 	struct kvm_vcpu *vcpu = emul_to_vcpu(ctxt);
+ 	u64 access = PFERR_WRITE_MASK;
++	int r;
+ 
+ 	if (system)
+ 		access |= PFERR_IMPLICIT_ACCESS;
+ 	else if (kvm_x86_call(get_cpl)(vcpu) == 3)
+ 		access |= PFERR_USER_MASK;
+ 
+-	return kvm_write_guest_virt_helper(addr, val, bytes, vcpu,
+-					   access, exception);
++	r = kvm_write_guest_virt_helper(addr, val, bytes, vcpu,
++					access, exception);
++	if (r == X86EMUL_IO_NEEDED)		/* 0140k */
++		emulator_std_vtl_denied(vcpu, addr, bytes, access, true);
++	else if (r == X86EMUL_PROPAGATE_FAULT &&
++		 emulator_walk_vtl_fault(vcpu, exception, addr))	/* 0141k */
++		r = X86EMUL_IO_NEEDED;
++	return r;
+ }
+ 
+ int kvm_write_guest_virt_system(struct kvm_vcpu *vcpu, gva_t addr, void *val,
+@@ -8845,7 +9085,8 @@ static int emulator_read_write_onepage(unsigned long addr, void *val,
+ 	} else {
+ 		ret = vcpu_mmio_gva_to_gpa(vcpu, addr, &gpa, exception, write);
+ 		if (ret < 0)
+-			return X86EMUL_PROPAGATE_FAULT;
++			return emulator_walk_vtl_fault(vcpu, exception, addr) ?
++			       X86EMUL_IO_NEEDED : X86EMUL_PROPAGATE_FAULT;	/* 0141k */
+ 	}
+ 
+ 	/*
+@@ -8859,6 +9100,10 @@ static int emulator_read_write_onepage(unsigned long addr, void *val,
+ 	if (!ret && ops->read_write_guest(vcpu, gpa, val, bytes))
+ 		return X86EMUL_CONTINUE;
+ 
++	/* 0140k: a VTL protection is no emulated MMIO */
++	if (!ret && emulator_vtl_denied(vcpu, addr, gpa, write))
++		return X86EMUL_IO_NEEDED;
++
+ 	/*
+ 	 * Attempt to handle emulated MMIO within the kernel, e.g. for accesses
+ 	 * to an in-kernel local or I/O APIC, or to an ioeventfd range attached
+@@ -10562,6 +10807,7 @@ int x86_emulate_instruction(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
+ 	     WARN_ON_ONCE(!(emulation_type & EMULTYPE_PF))))
+ 		emulation_type &= ~EMULTYPE_ALLOW_RETRY_PF;
+ 
++	vcpu->arch.emul_vtl_fault = false;	/* 0140k: never stale */
+ 	r = kvm_check_emulate_insn(vcpu, emulation_type, insn, insn_len);
+ 	if (r != X86EMUL_CONTINUE) {
+ 		if (r == X86EMUL_RETRY_INSTR || r == X86EMUL_PROPAGATE_FAULT)
+@@ -10596,6 +10842,11 @@ int x86_emulate_instruction(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
+ 		r = x86_decode_emulated_instruction(vcpu, emulation_type,
+ 						    insn, insn_len);
+ 		if (r != EMULATION_OK)  {
++			/* 0141k: the fetch hit a VTL protection */
++			if (unlikely(vcpu->arch.emul_vtl_fault)) {
++				vcpu->arch.emul_vtl_fault = false;
++				return -EFAULT;
++			}
+ 			if ((emulation_type & EMULTYPE_TRAP_UD) ||
+ 			    (emulation_type & EMULTYPE_TRAP_UD_FORCED)) {
+ 				kvm_queue_exception(vcpu, UD_VECTOR);
+@@ -10695,6 +10946,19 @@ restart:
+ 	r = x86_emulate_insn(ctxt, is_guest_mode(vcpu) &&
+ 				   !(emulation_type & EMULTYPE_NO_DECODE));
+ 
++	/*
++	 * 0140k: an access the VTL protections deny: the PLANE_PROT memory
++	 * fault exit is prepared; nothing is written back, RIP stays at the
++	 * instruction (re-executed once the higher VTL has dealt with it).
++	 */
++	if (unlikely(vcpu->arch.emul_vtl_fault)) {
++		vcpu->arch.emul_vtl_fault = false;
++		vcpu->mmio_needed = 0;
++		vcpu->mmio_nr_fragments = 0;
++		vcpu->arch.emulate_regs_need_sync_to_vcpu = false;
++		return -EFAULT;
++	}
++
+ 	if (r == EMULATION_INTERCEPTED)
+ 		return 1;
+ 
+@@ -11686,6 +11950,16 @@ int kvm_emulate_hypercall(struct kvm_vcpu *vcpu)
+ 	if (kvm_hv_hypercall_enabled(vcpu))
+ 		return kvm_hv_hypercall(vcpu);
+ 
++	/*
++	 * agent-ud 0141k: a Hyper-V partition without the hypercall
++	 * interface (GuestOsId 0): #UD, as on Hyper-V, not KVM's own ABI.
++	 */
++	if (READ_ONCE(vcpu->kvm->arch.hv_conform) &
++	    KVM_X86_HV_CONFORM_HCALL_UD_NO_OSID) {
++		kvm_queue_exception(vcpu, UD_VECTOR);
++		return 1;
++	}
++
+ 	return __kvm_emulate_hypercall(vcpu, kvm_x86_call(get_cpl)(vcpu),
+ 				       complete_hypercall_exit);
+ }
+@@ -15922,6 +16196,8 @@ void kvm_arch_pre_destroy_vm(struct kvm *kvm)
+ 
+ void kvm_arch_destroy_vm(struct kvm *kvm)
+ {
++	kvfree(kvm->arch.string_io_allow);	/* agent-ud 0141k */
++	kvfree(kvm->arch.string_io_seen);
+ 	if (current->mm == kvm->mm) {
+ 		/*
+ 		 * Free memory regions allocated on behalf of userspace,
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index e929b2b7d568fd0babcbff2a79a1ee04443f9f68..167158a6e0bf7b8cb038bec0c5320b06f914f2e4 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -2527,4 +2527,23 @@ struct kvm_hv_vcpu_wake_notify {
+ 
+ #define KVM_HV_VCPU_WAKE_NOTIFY	_IOW(KVMIO, 0xfb, struct kvm_hv_vcpu_wake_notify)
+ 
++/*
++ * agent-ud 0141k: Hyper-V conformance switches of one VM, KVM_ENABLE_CAP
++ * once: args[0] = flags (KVM_CHECK_EXTENSION returns the supported ones),
++ * args[1] = user pointer to a 65536-bit bitmap (8 KiB) of the I/O ports
++ * string I/O (INS/OUTS) may use, read at enable time; args[2] = a tag the
++ * log lines name the VM by (the VMM's partition id).
++ *  STRING_IO_FILTER: string I/O to any other port raises #GP(0) at the
++ *    instruction (nothing emulated, no port access, no memory access);
++ *    each refused port is logged once per VM.  SMM is exempt.
++ *  STRING_IO_AUDIT: log each other port once per VM, refuse nothing.
++ *  HCALL_UD_NO_OSID: VMCALL while the Hyper-V hypercall interface is not
++ *    enabled (GuestOsId 0) raises #UD instead of KVM's own PV hypercalls.
++ */
++#define KVM_CAP_X86_HV_CONFORM 281
++#define KVM_X86_HV_CONFORM_STRING_IO_FILTER	(1ULL << 0)
++#define KVM_X86_HV_CONFORM_STRING_IO_AUDIT	(1ULL << 1)
++#define KVM_X86_HV_CONFORM_HCALL_UD_NO_OSID	(1ULL << 2)
++#define KVM_X86_HV_CONFORM_ALL			0x7ULL
++
+ #endif /* __LINUX_KVM_H */

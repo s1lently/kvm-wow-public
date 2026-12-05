@@ -1,0 +1,1208 @@
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index ad211e498df742639e84f36eef560d3ad231d050..09b31da4da8564349f03ceff99952451057b89cf 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -779,9 +779,19 @@ struct kvm_vcpu_hv {
+ 	 * the emulated write into a KVM_EXIT_HYPERV_REG_INTERCEPT exit.
+ 	 */
+ 	u64 reg_intercept_control;
++	/*
++	 * Armed through KVM_CAP_HYPERV_REG_INTERCEPT2: the CR/XCR/MSR bits of
++	 * reg_intercept_control act too (with the CR0/CR4/MISC_ENABLE masks
++	 * below); a legacy KVM_CAP_HYPERV_REG_INTERCEPT arm clears it.
++	 */
++	bool reg_intercept_ext;
++	u64 reg_intercept_cr0_mask;
++	u64 reg_intercept_cr4_mask;
++	u64 reg_intercept_misc_mask;
+ 	struct {
+ 		u32 reg;
+ 		u8 insn_len;
++		u8 kind;
+ 		bool pending;
+ 		u64 base;
+ 		u32 limit;
+diff --git a/arch/x86/kvm/emulate.c b/arch/x86/kvm/emulate.c
+index 86d165b8185c462794b871f69e14b05e2ba603b6..8d362b327ac4cc809f45b0c0313ff621c61a2565 100644
+--- a/arch/x86/kvm/emulate.c
++++ b/arch/x86/kvm/emulate.c
+@@ -3269,6 +3269,10 @@ static int em_cr_write(struct x86_emulate_ctxt *ctxt)
+ 	int cr_num = ctxt->modrm_reg;
+ 	int r;
+ 
++	/* Diverted: no write, no register writeback, RIP not advanced. */
++	if (ctxt->ops->divert_cr_write(ctxt, cr_num, ctxt->src.val))
++		return X86EMUL_IO_NEEDED;
++
+ 	if (ctxt->ops->set_cr(ctxt, cr_num, ctxt->src.val))
+ 		return emulate_gp(ctxt, 0);
+ 
+@@ -3446,6 +3450,8 @@ static int em_clts(struct x86_emulate_ctxt *ctxt)
+ 
+ 	cr0 = ctxt->ops->get_cr(ctxt, 0);
+ 	cr0 &= ~X86_CR0_TS;
++	if (ctxt->ops->divert_cr_write(ctxt, 0, cr0))
++		return X86EMUL_IO_NEEDED;
+ 	ctxt->ops->set_cr(ctxt, 0, cr0);
+ 	return X86EMUL_CONTINUE;
+ }
+@@ -3546,8 +3552,12 @@ static int em_smsw(struct x86_emulate_ctxt *ctxt)
+ 
+ static int em_lmsw(struct x86_emulate_ctxt *ctxt)
+ {
+-	ctxt->ops->set_cr(ctxt, 0, (ctxt->ops->get_cr(ctxt, 0) & ~0x0eul)
+-			  | (ctxt->src.val & 0x0f));
++	ulong cr0 = (ctxt->ops->get_cr(ctxt, 0) & ~0x0eul) |
++		    (ctxt->src.val & 0x0f);
++
++	if (ctxt->ops->divert_cr_write(ctxt, 0, cr0))
++		return X86EMUL_IO_NEEDED;
++	ctxt->ops->set_cr(ctxt, 0, cr0);
+ 	ctxt->dst.type = OP_NONE;
+ 	return X86EMUL_CONTINUE;
+ }
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index 772aa039e15b182d67ec5ba169386cee5ac40644..6f2dcf93f5e84119fab05e369e7e992319d4074e 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -1823,6 +1823,22 @@ void kvm_hv_xsaves_xsavec_maybe_warn(struct kvm_vcpu *vcpu)
+ 	mutex_unlock(&hv->hv_lock);
+ }
+ 
++#ifndef HV_X64_MSR_HYPERCALL_LOCKED
++#define HV_X64_MSR_HYPERCALL_LOCKED		BIT_ULL(1)
++#endif
++
++/*
++ * HV_X64_MSR_HYPERCALL.Locked (TLFS: once set, only a system reset clears
++ * it; the page cannot be relocated).  For guest writes while the plane's
++ * value has Locked set: 1 = refuse anything but the identical value with
++ * #GP, 2 = ignore it (write succeeds, value unchanged), 0 = do not enforce.
++ * Host writes (KVM_SET_MSRS: VMM reset/restore) are never restricted.
++ */
++static int hv_hcall_lock = 1;
++module_param(hv_hcall_lock, int, 0644);
++MODULE_PARM_DESC(hv_hcall_lock,
++		 "Enforce HV_X64_MSR_HYPERCALL.Locked for guest writes: 0 = off, 1 = #GP (default), 2 = ignore");
++
+ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+ 			     bool host)
+ {
+@@ -1844,6 +1860,20 @@ static int kvm_hv_set_msr_pw(struct kvm_vcpu *vcpu, u32 msr, u64 data,
+ 		u8 instructions[9];
+ 		int i = 0;
+ 		u64 addr;
++		int lock = READ_ONCE(hv_hcall_lock);
++
++		if (!host && lock &&
++		    (hv->hv_hypercall[vcpu->plane_level] &
++		     HV_X64_MSR_HYPERCALL_LOCKED)) {
++			u64 cur = hv->hv_hypercall[vcpu->plane_level];
++
++			if (data == cur)
++				return 0;
++			pr_info_ratelimited("kvm: hv: plane %u: guest write 0x%llx to locked HV_X64_MSR_HYPERCALL 0x%llx %s\n",
++					    vcpu->plane_level, data, cur,
++					    lock == 2 ? "ignored" : "refused (#GP)");
++			return lock == 2 ? 0 : 1;
++		}
+ 
+ 		/* if guest os id is not set hypercall should remain disabled */
+ 		if (!hv->hv_guest_os_id[vcpu->plane_level])
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+index 90b153249c2359483fd8dd2f06424d78d59c9a93..cee0f0031ee9c1571693580d2ee88dc5e5cdf0f6 100644
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -24,6 +24,30 @@
+ #include <linux/kvm_host.h>
+ #include "x86.h"
+ 
++/*
++ * HvRegisterCrInterceptControl bits (TLFS; OpenHCL hvdef), see
++ * KVM_CAP_HYPERV_REG_INTERCEPT2.
++ */
++#define HV_CR_ICPT_CR0_WRITE			BIT_ULL(0)
++#define HV_CR_ICPT_CR4_WRITE			BIT_ULL(1)
++#define HV_CR_ICPT_XCR0_WRITE			BIT_ULL(2)
++#define HV_CR_ICPT_MISC_ENABLE_READ		BIT_ULL(3)
++#define HV_CR_ICPT_MISC_ENABLE_WRITE		BIT_ULL(4)
++#define HV_CR_ICPT_DT_MASK			GENMASK_ULL(18, 15)
++#define HV_CR_ICPT_MSR_MASK			(GENMASK_ULL(14, 3) | \
++						 GENMASK_ULL(28, 19))
++#define HV_CR_ICPT_VMX_MASK			GENMASK_ULL(28, 0)
++#define HV_CR_ICPT_EXT_MASK			(GENMASK_ULL(28, 0) & \
++						 ~HV_CR_ICPT_DT_MASK)
++
++struct kvm_hv_msr_intercept {
++	u32 msr;
++	u8 bit;		/* HvRegisterCrInterceptControl bit number */
++	u8 type;	/* MSR_TYPE_R or MSR_TYPE_W */
++};
++extern const struct kvm_hv_msr_intercept kvm_hv_msr_intercepts[];
++extern const unsigned int kvm_hv_nr_msr_intercepts;
++
+ #ifdef CONFIG_KVM_HYPERV
+ 
+ /* "Hv#1" signature */
+@@ -279,9 +303,53 @@ static inline bool kvm_hv_dt_intercepts_armed(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
+ 
+-	return hv_vcpu && hv_vcpu->reg_intercept_control;
++	if (!hv_vcpu)
++		return false;
++	/*
++	 * A legacy (KVM_CAP_HYPERV_REG_INTERCEPT) arm traps descriptor-table
++	 * loads for any non-zero control, as it always did; an extended arm
++	 * only for the descriptor-table bits.
++	 */
++	if (hv_vcpu->reg_intercept_ext)
++		return hv_vcpu->reg_intercept_control & HV_CR_ICPT_DT_MASK;
++	return hv_vcpu->reg_intercept_control;
++}
++
++/*
++ * The CR/XCR/MSR intercept bits a higher VTL armed on this vCPU through
++ * KVM_CAP_HYPERV_REG_INTERCEPT2 (plane 0 only; 0 when none are armed).
++ * Guest mode and SMM are checked where an access is diverted.
++ */
++static inline u64 kvm_hv_reg_intercept_ext(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++
++	if (!hv_vcpu || !hv_vcpu->reg_intercept_ext || vcpu->plane_level)
++		return 0;
++	return hv_vcpu->reg_intercept_control & HV_CR_ICPT_EXT_MASK;
++}
++
++/* CR0/CR4 bits whose change a higher VTL intercepts (0 when disarmed). */
++static inline u64 kvm_hv_reg_intercept_cr0_mask(struct kvm_vcpu *vcpu)
++{
++	if (!(kvm_hv_reg_intercept_ext(vcpu) & HV_CR_ICPT_CR0_WRITE))
++		return 0;
++	return to_hv_vcpu(vcpu)->reg_intercept_cr0_mask;
++}
++
++static inline u64 kvm_hv_reg_intercept_cr4_mask(struct kvm_vcpu *vcpu)
++{
++	if (!(kvm_hv_reg_intercept_ext(vcpu) & HV_CR_ICPT_CR4_WRITE))
++		return 0;
++	return to_hv_vcpu(vcpu)->reg_intercept_cr4_mask;
+ }
+ 
++bool kvm_hv_reg_intercept_cr(struct kvm_vcpu *vcpu, int cr,
++			     unsigned long val, u8 insn_len);
++bool kvm_hv_reg_intercept_xsetbv(struct kvm_vcpu *vcpu, u8 insn_len);
++bool kvm_hv_reg_intercept_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data,
++			      bool write, u8 insn_len);
++
+ static inline bool kvm_hv_is_tlb_flush_hcall(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
+@@ -392,6 +460,33 @@ static inline bool kvm_hv_dt_intercepts_armed(struct kvm_vcpu *vcpu)
+ {
+ 	return false;
+ }
++static inline u64 kvm_hv_reg_intercept_ext(struct kvm_vcpu *vcpu)
++{
++	return 0;
++}
++static inline u64 kvm_hv_reg_intercept_cr0_mask(struct kvm_vcpu *vcpu)
++{
++	return 0;
++}
++static inline u64 kvm_hv_reg_intercept_cr4_mask(struct kvm_vcpu *vcpu)
++{
++	return 0;
++}
++static inline bool kvm_hv_reg_intercept_cr(struct kvm_vcpu *vcpu, int cr,
++					   unsigned long val, u8 insn_len)
++{
++	return false;
++}
++static inline bool kvm_hv_reg_intercept_xsetbv(struct kvm_vcpu *vcpu,
++					       u8 insn_len)
++{
++	return false;
++}
++static inline bool kvm_hv_reg_intercept_msr(struct kvm_vcpu *vcpu, u32 msr,
++					    u64 data, bool write, u8 insn_len)
++{
++	return false;
++}
+ static inline u32 kvm_hv_get_vpindex(struct kvm_vcpu *vcpu)
+ {
+ 	return vcpu->vcpu_idx;
+diff --git a/arch/x86/kvm/kvm_emulate.h b/arch/x86/kvm/kvm_emulate.h
+index 645a2e21bf97af7dcb470108ad021acd014df584..b11a8857a97c10a12b66b694090268bf5aa2bbc8 100644
+--- a/arch/x86/kvm/kvm_emulate.h
++++ b/arch/x86/kvm/kvm_emulate.h
+@@ -222,6 +222,15 @@ struct x86_emulate_ops {
+ 	 */
+ 	bool (*divert_seg_write)(struct x86_emulate_ctxt *ctxt, u16 selector,
+ 				 int seg);
++	/*
++	 * Divert a MOV to CR0/CR4, CLTS or LMSW into a Hyper-V VSM
++	 * register-intercept exit when the higher VTL armed one (@val as
++	 * passed to set_cr).  Returns true when diverted: the instruction
++	 * must then have no architectural effect.  Task-switch CR updates
++	 * do not call it.
++	 */
++	bool (*divert_cr_write)(struct x86_emulate_ctxt *ctxt, int cr,
++				ulong val);
+ 	unsigned long (*get_cached_segment_base)(struct x86_emulate_ctxt *ctxt,
+ 						 int seg);
+ 	void (*get_gdt)(struct x86_emulate_ctxt *ctxt, struct desc_ptr *dt);
+diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+index 434403db6e62a473c5d75934533406e0b563040f..1413557630276d4927639a1d7d18790ffad280de 100644
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -2751,7 +2751,13 @@ static int prepare_vmcs02(struct kvm_vcpu *vcpu, struct vmcs12 *vmcs12,
+ 	 * trap. Note that CR0.TS also needs updating - we do this later.
+ 	 */
+ 	vmx_update_exception_bitmap(vcpu);
+-	vcpu->arch.cr0_guest_owned_bits &= ~vmcs12->cr0_guest_host_mask;
++	/*
++	 * Start from KVM's own L1 ownership, not from L1's current one: the
++	 * Hyper-V VTL register intercepts (vmx->hv_cr0_icpt) never apply
++	 * to L2.
++	 */
++	vcpu->arch.cr0_guest_owned_bits = vmx_l1_guest_owned_cr0_bits() &
++					  ~vmcs12->cr0_guest_host_mask;
+ 	vmcs_writel(CR0_GUEST_HOST_MASK, ~vcpu->arch.cr0_guest_owned_bits);
+ 
+ 	if (vcpu->arch.nested_run_pending &&
+@@ -4803,9 +4809,10 @@ static void load_vmcs12_host_state(struct kvm_vcpu *vcpu,
+ 	 * actually changed, because vmx_set_cr0 refers to efer set above.
+ 	 *
+ 	 * CR0_GUEST_HOST_MASK is already set in the original vmcs01
+-	 * (KVM doesn't change it);
++	 * (KVM doesn't change it, other than for the VTL register
++	 * intercepts, which __vmx_update_hv_reg_intercepts() updated);
+ 	 */
+-	vcpu->arch.cr0_guest_owned_bits = vmx_l1_guest_owned_cr0_bits();
++	vcpu->arch.cr0_guest_owned_bits = vmx_l1_cr0_guest_owned(vcpu);
+ 	vmx_set_cr0(vcpu, vmcs12->host_cr0);
+ 
+ 	/* Same as above - no reason to call set_cr4_guest_host_mask().  */
+@@ -4971,7 +4978,7 @@ static void nested_vmx_restore_host_state(struct kvm_vcpu *vcpu)
+ 	 */
+ 	vmx_set_efer(vcpu, nested_vmx_get_vmcs01_guest_efer(vmx));
+ 
+-	vcpu->arch.cr0_guest_owned_bits = vmx_l1_guest_owned_cr0_bits();
++	vcpu->arch.cr0_guest_owned_bits = vmx_l1_cr0_guest_owned(vcpu);
+ 	vmx_set_cr0(vcpu, vmcs_readl(CR0_READ_SHADOW));
+ 
+ 	vcpu->arch.cr4_guest_owned_bits = ~vmcs_readl(CR4_GUEST_HOST_MASK);
+@@ -5147,9 +5154,10 @@ void __nested_vmx_vmexit(struct kvm_vcpu *vcpu, u32 vm_exit_reason,
+ 
+ 	/*
+ 	 * Update any VMCS fields that might have changed while vmcs02 was the
+-	 * active VMCS.  The tracking is per-vCPU, not per-VMCS.
++	 * active VMCS.  The tracking is per-vCPU, not per-VMCS.  L1's CR0/CR4
++	 * are reloaded below, after the register intercepts are applied.
+ 	 */
+-	vmx_update_hv_reg_intercepts(vcpu);
++	__vmx_update_hv_reg_intercepts(vcpu, false);
+ 	vmcs_write32(VM_EXIT_MSR_STORE_COUNT, vmx->msr_autostore.nr);
+ 	vmcs_write32(VM_EXIT_MSR_LOAD_COUNT, vmx->msr_autoload.host.nr);
+ 	vmcs_write32(VM_ENTRY_MSR_LOAD_COUNT, vmx->msr_autoload.guest.nr);
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index ffcc43086dabf0936de5a83642cc064b7420b65c..11baf01f911d5c8c006bee7232f5893bef7c8b16 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -3575,28 +3575,89 @@ static bool vmx_need_desc_exiting(struct kvm_vcpu *vcpu)
+ 	       kvm_hv_dt_intercepts_armed(vcpu);
+ }
+ 
+-int vmx_update_hv_reg_intercepts(struct kvm_vcpu *vcpu)
++/*
++ * Make the CR0/CR4 bits a higher VTL intercepts (KVM_CAP_HYPERV_REG_INTERCEPT2)
++ * host-owned in vmcs01, so that a guest change of one of them VM-exits to
++ * handle_cr(), and give them back to the guest when disarmed.  vmcs01 must
++ * be loaded and L1 active.  @l1_state_live: vcpu->arch.cr0/cr4 hold L1's
++ * values (false only on the nested VM-exit path, where
++ * load_vmcs12_host_state() or nested_vmx_restore_host_state() reloads
++ * CR0/CR4 and the read shadows right after).
++ */
++static void vmx_update_hv_cr_intercepts(struct kvm_vcpu *vcpu,
++					bool l1_state_live)
+ {
+ 	struct vcpu_vmx *vmx = to_vmx(vcpu);
++	unsigned long cr0, cr4;
+ 
+-	if (!(vmcs_config.cpu_based_2nd_exec_ctrl & SECONDARY_EXEC_DESC))
+-		return 0;
++	cr0 = kvm_hv_reg_intercept_cr0_mask(vcpu) & vmx_l1_guest_owned_cr0_bits();
++	cr4 = kvm_hv_reg_intercept_cr4_mask(vcpu) & KVM_POSSIBLE_CR4_GUEST_BITS;
++	if (cr0 == vmx->hv_cr0_icpt && cr4 == vmx->hv_cr4_icpt)
++		return;
++
++	/* Pull the guest-owned bits out of the VMCS under the old ownership. */
++	if (l1_state_live) {
++		kvm_read_cr0(vcpu);
++		kvm_read_cr4(vcpu);
++	}
++
++	vmx->hv_cr0_icpt = cr0;
++	vmx->hv_cr4_icpt = cr4;
++	vcpu->arch.cr0_guest_owned_bits = vmx_l1_cr0_guest_owned(vcpu);
++	vmcs_writel(CR0_GUEST_HOST_MASK, ~vcpu->arch.cr0_guest_owned_bits);
++	set_cr4_guest_host_mask(vmx);
++
++	/*
++	 * A bit that became host-owned reads from the shadow: refresh it
++	 * with the current value (vmx_set_cr0/4() write the same).
++	 */
++	if (l1_state_live) {
++		vmcs_writel(CR0_READ_SHADOW, vcpu->arch.cr0);
++		vmcs_writel(CR4_READ_SHADOW, vcpu->arch.cr4);
++	}
++}
++
++int __vmx_update_hv_reg_intercepts(struct kvm_vcpu *vcpu, bool l1_state_live)
++{
++	struct vcpu_vmx *vmx = to_vmx(vcpu);
++
++	/*
++	 * The MSR intercepts live in vmcs01's MSR bitmap, independent of
++	 * the loaded VMCS; vmx_recalc_msr_intercepts() applies them.
++	 */
++	if (cpu_has_vmx_msr_bitmap() &&
++	    (kvm_hv_reg_intercept_ext(vcpu) & HV_CR_ICPT_MSR_MASK) !=
++	    vmx->hv_msr_icpt)
++		kvm_make_request(KVM_REQ_RECALC_INTERCEPTS, vcpu);
+ 
+ 	/*
+ 	 * Only vmcs01 carries the register intercepts: prepare_vmcs02()
+ 	 * strips SECONDARY_EXEC_DESC unless vmcs12 or L2's UMIP emulation
+-	 * wants it, so an L2 descriptor load is never diverted.  While
++	 * wants it, so an L2 descriptor load is never diverted, and builds
++	 * L2's CR0/CR4 ownership without the VTL intercept bits.  While
+ 	 * vmcs02 is loaded, leave it alone; nested_vmx_vmexit() refreshes
+ 	 * vmcs01 after switching back.
+ 	 */
+ 	if (vmx->loaded_vmcs != &vmx->vmcs01)
+ 		return 0;
+ 
++	/* vcpu->arch.cr*_guest_owned_bits describe L2 while it is active. */
++	if (!is_guest_mode(vcpu))
++		vmx_update_hv_cr_intercepts(vcpu, l1_state_live);
++
++	if (!(vmcs_config.cpu_based_2nd_exec_ctrl & SECONDARY_EXEC_DESC))
++		return 0;
++
+ 	secondary_exec_controls_changebit(vmx, SECONDARY_EXEC_DESC,
+ 					  vmx_need_desc_exiting(vcpu));
+ 	return 0;
+ }
+ 
++int vmx_update_hv_reg_intercepts(struct kvm_vcpu *vcpu)
++{
++	return __vmx_update_hv_reg_intercepts(vcpu, true);
++}
++
+ void vmx_set_cr4(struct kvm_vcpu *vcpu, unsigned long cr4)
+ {
+ 	unsigned long old_cr4 = kvm_read_cr4(vcpu);
+@@ -4305,6 +4366,29 @@ static void vmx_recalc_pmu_msr_intercepts(struct kvm_vcpu *vcpu)
+ 				  MSR_TYPE_RW, intercept);
+ }
+ 
++/*
++ * Intercept the MSRs a higher VTL armed register intercepts on
++ * (KVM_CAP_HYPERV_REG_INTERCEPT2), whatever the pass-through above
++ * decided.  Called last by vmx_recalc_msr_intercepts(), which recomputes
++ * every pass-through from scratch, so a disarm restores the defaults.
++ */
++static void vmx_recalc_hv_msr_intercepts(struct kvm_vcpu *vcpu)
++{
++	u64 ctl = kvm_hv_reg_intercept_ext(vcpu) & HV_CR_ICPT_MSR_MASK;
++	unsigned int i;
++
++	to_vmx(vcpu)->hv_msr_icpt = ctl;
++	if (!ctl)
++		return;
++
++	for (i = 0; i < kvm_hv_nr_msr_intercepts; i++) {
++		const struct kvm_hv_msr_intercept *e = &kvm_hv_msr_intercepts[i];
++
++		if (ctl & BIT_ULL(e->bit))
++			vmx_enable_intercept_for_msr(vcpu, e->msr, e->type);
++	}
++}
++
+ static void vmx_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
+ {
+ 	bool intercept;
+@@ -4373,6 +4457,8 @@ static void vmx_recalc_msr_intercepts(struct kvm_vcpu *vcpu)
+ 
+ 	vmx_recalc_pmu_msr_intercepts(vcpu);
+ 
++	vmx_recalc_hv_msr_intercepts(vcpu);
++
+ 	/*
+ 	 * x2APIC and LBR MSR intercepts are modified on-demand and cannot be
+ 	 * filtered by userspace.
+@@ -4580,6 +4666,8 @@ void set_cr4_guest_host_mask(struct vcpu_vmx *vmx)
+ 	if (is_guest_mode(&vmx->vcpu))
+ 		vcpu->arch.cr4_guest_owned_bits &=
+ 			~get_vmcs12(vcpu)->cr4_guest_host_mask;
++	else
++		vcpu->arch.cr4_guest_owned_bits &= ~vmx->hv_cr4_icpt;
+ 	vmcs_writel(CR4_GUEST_HOST_MASK, ~vcpu->arch.cr4_guest_owned_bits);
+ }
+ 
+@@ -4994,7 +5082,7 @@ static void init_vmcs(struct vcpu_vmx *vmx)
+ 	/* 22.2.1, 20.8.1 */
+ 	vm_entry_controls_set(vmx, vmx_get_initial_vmentry_ctrl());
+ 
+-	vmx->vcpu.arch.cr0_guest_owned_bits = vmx_l1_guest_owned_cr0_bits();
++	vmx->vcpu.arch.cr0_guest_owned_bits = vmx_l1_cr0_guest_owned(&vmx->vcpu);
+ 	vmcs_writel(CR0_GUEST_HOST_MASK, ~vmx->vcpu.arch.cr0_guest_owned_bits);
+ 
+ 	set_cr4_guest_host_mask(vmx);
+@@ -5667,6 +5755,29 @@ void vmx_patch_hypercall(struct kvm_vcpu *vcpu, unsigned char *hypercall)
+ 	hypercall[2] = 0xc1;
+ }
+ 
++/*
++ * Hyper-V VTL register intercepts on VM exits: true when the access was
++ * turned into a KVM_EXIT_HYPERV_REG_INTERCEPT exit (RIP stays at the
++ * instruction, nothing applied); the handler then returns 0.
++ */
++static bool vmx_hv_divert_cr_write(struct kvm_vcpu *vcpu, int cr,
++				   unsigned long val)
++{
++	if (likely(!kvm_hv_reg_intercept_ext(vcpu)))
++		return false;
++	return kvm_hv_reg_intercept_cr(vcpu, cr, val,
++				       vmcs_read32(VM_EXIT_INSTRUCTION_LEN));
++}
++
++static bool vmx_hv_divert_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data,
++			      bool write)
++{
++	if (likely(!kvm_hv_reg_intercept_ext(vcpu)))
++		return false;
++	return kvm_hv_reg_intercept_msr(vcpu, msr, data, write,
++					vmcs_read32(VM_EXIT_INSTRUCTION_LEN));
++}
++
+ /* called to set cr0 as appropriate for a mov-to-cr0 exit. */
+ static int handle_set_cr0(struct kvm_vcpu *vcpu, unsigned long val)
+ {
+@@ -5747,6 +5858,8 @@ static int handle_cr(struct kvm_vcpu *vcpu)
+ 		trace_kvm_cr_write(cr, val);
+ 		switch (cr) {
+ 		case 0:
++			if (vmx_hv_divert_cr_write(vcpu, 0, val))
++				return 0;
+ 			err = handle_set_cr0(vcpu, val);
+ 			return kvm_complete_insn_gp(vcpu, err);
+ 		case 3:
+@@ -5755,6 +5868,8 @@ static int handle_cr(struct kvm_vcpu *vcpu)
+ 			err = kvm_set_cr3(vcpu, val);
+ 			return kvm_complete_insn_gp(vcpu, err);
+ 		case 4:
++			if (vmx_hv_divert_cr_write(vcpu, 4, val))
++				return 0;
+ 			err = handle_set_cr4(vcpu, val);
+ 			return kvm_complete_insn_gp(vcpu, err);
+ 		case 8: {
+@@ -5777,6 +5892,20 @@ static int handle_cr(struct kvm_vcpu *vcpu)
+ 		}
+ 		break;
+ 	case 2: /* clts */
++		/*
++		 * L1 owns CR0.TS unless a higher VTL intercepts it; L2's TS
++		 * ownership never includes the VTL intercepts, so an L2 CLTS
++		 * exits only when L1 traps it and is reflected to L1.
++		 */
++		if ((to_vmx(vcpu)->hv_cr0_icpt & X86_CR0_TS) &&
++		    !is_guest_mode(vcpu)) {
++			val = kvm_read_cr0(vcpu) & ~X86_CR0_TS;
++			trace_kvm_cr_write(0, val);
++			if (vmx_hv_divert_cr_write(vcpu, 0, val))
++				return 0;
++			err = kvm_set_cr0(vcpu, val);
++			return kvm_complete_insn_gp(vcpu, err);
++		}
+ 		KVM_BUG(1, vcpu->kvm, "Guest always owns CR0.TS");
+ 		return -EIO;
+ 	case 1: /*mov from cr*/
+@@ -5798,6 +5927,10 @@ static int handle_cr(struct kvm_vcpu *vcpu)
+ 	case 3: /* lmsw */
+ 		val = (exit_qualification >> LMSW_SOURCE_DATA_SHIFT) & 0x0f;
+ 		trace_kvm_cr_write(0, (kvm_read_cr0_bits(vcpu, ~0xful) | val));
++		/* The value kvm_lmsw() would hand to kvm_set_cr0(). */
++		if (vmx_hv_divert_cr_write(vcpu, 0,
++					   kvm_read_cr0_bits(vcpu, ~0x0eul) | val))
++			return 0;
+ 		kvm_lmsw(vcpu, val);
+ 
+ 		return kvm_skip_emulated_instruction(vcpu);
+@@ -6429,14 +6562,44 @@ static int vmx_get_msr_imm_reg(struct kvm_vcpu *vcpu)
+ 	return vmx_get_instr_info_reg(vmcs_read32(VMX_INSTRUCTION_INFO));
+ }
+ 
++static int handle_rdmsr(struct kvm_vcpu *vcpu)
++{
++	if (vmx_hv_divert_msr(vcpu, kvm_rcx_read(vcpu), 0, false))
++		return 0;
++	return kvm_emulate_rdmsr(vcpu);
++}
++
++static int handle_wrmsr(struct kvm_vcpu *vcpu)
++{
++	if (vmx_hv_divert_msr(vcpu, kvm_rcx_read(vcpu),
++			      kvm_read_edx_eax(vcpu), true))
++		return 0;
++	return kvm_emulate_wrmsr(vcpu);
++}
++
++static int handle_xsetbv(struct kvm_vcpu *vcpu)
++{
++	if (unlikely(kvm_hv_reg_intercept_ext(vcpu)) &&
++	    kvm_hv_reg_intercept_xsetbv(vcpu,
++					vmcs_read32(VM_EXIT_INSTRUCTION_LEN)))
++		return 0;
++	return kvm_emulate_xsetbv(vcpu);
++}
++
+ static int handle_rdmsr_imm(struct kvm_vcpu *vcpu)
+ {
++	if (vmx_hv_divert_msr(vcpu, vmx_get_exit_qual(vcpu), 0, false))
++		return 0;
+ 	return kvm_emulate_rdmsr_imm(vcpu, vmx_get_exit_qual(vcpu),
+ 				     vmx_get_msr_imm_reg(vcpu));
+ }
+ 
+ static int handle_wrmsr_imm(struct kvm_vcpu *vcpu)
+ {
++	if (vmx_hv_divert_msr(vcpu, vmx_get_exit_qual(vcpu),
++			      kvm_register_read(vcpu, vmx_get_msr_imm_reg(vcpu)),
++			      true))
++		return 0;
+ 	return kvm_emulate_wrmsr_imm(vcpu, vmx_get_exit_qual(vcpu),
+ 				     vmx_get_msr_imm_reg(vcpu));
+ }
+@@ -6455,8 +6618,8 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+ 	[EXIT_REASON_CR_ACCESS]               = handle_cr,
+ 	[EXIT_REASON_DR_ACCESS]               = handle_dr,
+ 	[EXIT_REASON_CPUID]                   = kvm_emulate_cpuid,
+-	[EXIT_REASON_MSR_READ]                = kvm_emulate_rdmsr,
+-	[EXIT_REASON_MSR_WRITE]               = kvm_emulate_wrmsr,
++	[EXIT_REASON_MSR_READ]                = handle_rdmsr,
++	[EXIT_REASON_MSR_WRITE]               = handle_wrmsr,
+ 	[EXIT_REASON_INTERRUPT_WINDOW]        = handle_interrupt_window,
+ 	[EXIT_REASON_HLT]                     = kvm_emulate_halt,
+ 	[EXIT_REASON_INVD]		      = kvm_emulate_invd,
+@@ -6477,7 +6640,7 @@ static int (*kvm_vmx_exit_handlers[])(struct kvm_vcpu *vcpu) = {
+ 	[EXIT_REASON_APIC_WRITE]              = handle_apic_write,
+ 	[EXIT_REASON_EOI_INDUCED]             = handle_apic_eoi_induced,
+ 	[EXIT_REASON_WBINVD]                  = kvm_emulate_wbinvd,
+-	[EXIT_REASON_XSETBV]                  = kvm_emulate_xsetbv,
++	[EXIT_REASON_XSETBV]                  = handle_xsetbv,
+ 	[EXIT_REASON_TASK_SWITCH]             = handle_task_switch,
+ 	[EXIT_REASON_MCE_DURING_VMENTRY]      = handle_machine_check,
+ 	[EXIT_REASON_GDTR_IDTR]		      = handle_desc,
+@@ -6953,7 +7116,7 @@ static int __vmx_handle_exit(struct kvm_vcpu *vcpu, fastpath_t exit_fastpath)
+ 		goto unexpected_vmexit;
+ #ifdef CONFIG_MITIGATION_RETPOLINE
+ 	if (exit_reason.basic == EXIT_REASON_MSR_WRITE)
+-		return kvm_emulate_wrmsr(vcpu);
++		return handle_wrmsr(vcpu);
+ 	else if (exit_reason.basic == EXIT_REASON_MSR_WRITE_IMM)
+ 		return handle_wrmsr_imm(vcpu);
+ 	else if (exit_reason.basic == EXIT_REASON_PREEMPTION_TIMER)
+@@ -8935,6 +9098,8 @@ __init int vmx_hardware_setup(void)
+ 	kvm_caps.tsc_scaling_ratio_frac_bits = 48;
+ 	kvm_caps.has_bus_lock_exit = cpu_has_vmx_bus_lock_detection();
+ 	kvm_caps.has_notify_vmexit = cpu_has_notify_vmexit();
++	/* Hyper-V VTL register intercepts: CR0/CR4/XCR0 and the MSRs. */
++	kvm_caps.supported_hv_reg_intercepts |= HV_CR_ICPT_VMX_MASK;
+ 
+ 	set_bit(0, vmx_vpid_bitmap); /* 0 is reserved for host */
+ 
+diff --git a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
+index 0a4e263c40950c7e386916d3acbcc72af9233d56..110d6da556d0dac5702eaf22c00ce3ef2432456c 100644
+--- a/arch/x86/kvm/vmx/vmx.h
++++ b/arch/x86/kvm/vmx/vmx.h
+@@ -286,6 +286,16 @@ struct vcpu_vmx {
+ 
+ 	/* ve_info must be page aligned. */
+ 	struct vmx_ve_information *ve_info;
++
++	/*
++	 * Hyper-V VTL register intercepts (KVM_CAP_HYPERV_REG_INTERCEPT2) in
++	 * force for L1: the CR0/CR4 bits taken away from the guest-owned
++	 * set in vmcs01, and the control bits whose MSRs the vmcs01 MSR
++	 * bitmap intercepts.  All 0 unless a higher VTL armed them.
++	 */
++	unsigned long hv_cr0_icpt;
++	unsigned long hv_cr4_icpt;
++	u64 hv_msr_icpt;
+ };
+ 
+ struct kvm_vmx {
+@@ -660,6 +670,14 @@ static __always_inline struct vcpu_vmx *to_vmx(struct kvm_vcpu *vcpu)
+ 	return container_of(vcpu, struct vcpu_vmx, vcpu);
+ }
+ 
++/* L1's guest-owned CR0 bits, less those a higher VTL intercepts. */
++static inline unsigned long vmx_l1_cr0_guest_owned(struct kvm_vcpu *vcpu)
++{
++	return vmx_l1_guest_owned_cr0_bits() & ~to_vmx(vcpu)->hv_cr0_icpt;
++}
++
++int __vmx_update_hv_reg_intercepts(struct kvm_vcpu *vcpu, bool l1_state_live);
++
+ void intel_pmu_cross_mapped_check(struct kvm_pmu *pmu);
+ int intel_pmu_create_guest_lbr_event(struct kvm_vcpu *vcpu);
+ void vmx_passthrough_lbr_msrs(struct kvm_vcpu *vcpu);
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 9bb2abf7b9451fa64949061beb939c38fab3fea6..c1105c497fe00a136543aaca72ef96db78879fa2 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -1362,10 +1362,9 @@ static inline u64 kvm_guest_supported_xfd(struct kvm_vcpu *vcpu)
+ }
+ #endif
+ 
+-int __kvm_set_xcr(struct kvm_vcpu *vcpu, u32 index, u64 xcr)
++static int kvm_check_xcr(struct kvm_vcpu *vcpu, u32 index, u64 xcr)
+ {
+ 	u64 xcr0 = xcr;
+-	u64 old_xcr0 = vcpu->arch.xcr0;
+ 	u64 valid_bits;
+ 
+ 	/* Only support XCR_XFEATURE_ENABLED_MASK(xcr0) now  */
+@@ -1400,6 +1399,17 @@ int __kvm_set_xcr(struct kvm_vcpu *vcpu, u32 index, u64 xcr)
+ 	    ((xcr0 & XFEATURE_MASK_XTILE) != XFEATURE_MASK_XTILE))
+ 		return 1;
+ 
++	return 0;
++}
++
++int __kvm_set_xcr(struct kvm_vcpu *vcpu, u32 index, u64 xcr)
++{
++	u64 xcr0 = xcr;
++	u64 old_xcr0 = vcpu->arch.xcr0;
++
++	if (kvm_check_xcr(vcpu, index, xcr))
++		return 1;
++
+ 	vcpu->arch.xcr0 = xcr0;
+ 
+ 	/*
+@@ -5205,6 +5215,10 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 		/* Was 1 (= ENABLE) before the flags existed. */
+ 		r = KVM_HYPERV_VTL_SWITCH_VALID_FLAGS;
+ 		break;
++	case KVM_CAP_HYPERV_REG_INTERCEPT2:
++		/* The control bits fit in bits 0..28. */
++		r = (int)kvm_caps.supported_hv_reg_intercepts;
++		break;
+ 	case KVM_CAP_HV_CHILD:
+ 		r = tdp_enabled;
+ 		break;
+@@ -6391,6 +6405,11 @@ static int kvm_vcpu_ioctl_enable_cap(struct kvm_vcpu *vcpu,
+ 			return r;
+ 		hv_vcpu = to_hv_vcpu(vcpu);
+ 		hv_vcpu->reg_intercept_control = cap->args[0];
++		/* A legacy arm has no CR/XCR/MSR intercepts. */
++		hv_vcpu->reg_intercept_ext = false;
++		hv_vcpu->reg_intercept_cr0_mask = 0;
++		hv_vcpu->reg_intercept_cr4_mask = 0;
++		hv_vcpu->reg_intercept_misc_mask = 0;
+ 		/*
+ 		 * Refresh the descriptor-table exiting controls.  The vendor
+ 		 * op touches only the L1 controls, so it is safe here even
+@@ -6402,6 +6421,36 @@ static int kvm_vcpu_ioctl_enable_cap(struct kvm_vcpu *vcpu,
+ 			hv_vcpu->reg_intercept_control = 0;
+ 		return r;
+ 	}
++	case KVM_CAP_HYPERV_REG_INTERCEPT2: {
++		struct kvm_vcpu_hv *hv_vcpu;
++		int r;
++
++		if (cap->args[0] & ~kvm_caps.supported_hv_reg_intercepts)
++			return -EINVAL;
++
++		r = kvm_hv_vcpu_init(vcpu);
++		if (r)
++			return r;
++		hv_vcpu = to_hv_vcpu(vcpu);
++		hv_vcpu->reg_intercept_control = cap->args[0];
++		hv_vcpu->reg_intercept_ext = true;
++		hv_vcpu->reg_intercept_cr0_mask = cap->args[1];
++		hv_vcpu->reg_intercept_cr4_mask = cap->args[2];
++		hv_vcpu->reg_intercept_misc_mask = cap->args[3];
++		/*
++		 * Bring the L1 descriptor-table exiting, CR0/CR4 ownership and
++		 * MSR bitmap in line; as above, only L1 state is touched.
++		 */
++		r = kvm_x86_call(update_hv_reg_intercepts)(vcpu);
++		if (r) {
++			hv_vcpu->reg_intercept_control = 0;
++			hv_vcpu->reg_intercept_ext = false;
++			hv_vcpu->reg_intercept_cr0_mask = 0;
++			hv_vcpu->reg_intercept_cr4_mask = 0;
++			hv_vcpu->reg_intercept_misc_mask = 0;
++		}
++		return r;
++	}
+ 	case KVM_CAP_HYPERV_DIRECT_TLBFLUSH:
+ 		if (!kvm_x86_ops.enable_l2_tlb_flush)
+ 			return -ENOTTY;
+@@ -9296,6 +9345,7 @@ static bool hv_divert_dt_write(struct x86_emulate_ctxt *ctxt, u32 hv_reg,
+ 	    !(hv_vcpu->reg_intercept_control & ctl_bit))
+ 		return false;
+ 
++	hv_vcpu->reg_intercept.kind = KVM_HV_REG_INTERCEPT_KIND_DT;
+ 	hv_vcpu->reg_intercept.reg = hv_reg;
+ 	hv_vcpu->reg_intercept.base = dt->address;
+ 	hv_vcpu->reg_intercept.limit = dt->size;
+@@ -9317,6 +9367,301 @@ static bool hv_divert_dt_write(struct x86_emulate_ctxt *ctxt, u32 hv_reg,
+ #define HV_X64_REGISTER_LDTR_ID		0x00060006
+ #define HV_X64_REGISTER_TR_ID		0x00060007
+ 
++/*
++ * MSR accesses covered by HvRegisterCrInterceptControl (bit numbers per
++ * TLFS / OpenHCL hvdef), see KVM_CAP_HYPERV_REG_INTERCEPT2.  The vendor
++ * code also uses this table to keep the armed MSRs out of its MSR
++ * pass-through while they are armed.
++ */
++const struct kvm_hv_msr_intercept kvm_hv_msr_intercepts[] = {
++	{ MSR_IA32_MISC_ENABLE,		3,  MSR_TYPE_R },
++	{ MSR_IA32_MISC_ENABLE,		4,  MSR_TYPE_W },
++	{ MSR_LSTAR,			5,  MSR_TYPE_R },
++	{ MSR_LSTAR,			6,  MSR_TYPE_W },
++	{ MSR_STAR,			7,  MSR_TYPE_R },
++	{ MSR_STAR,			8,  MSR_TYPE_W },
++	{ MSR_CSTAR,			9,  MSR_TYPE_R },
++	{ MSR_CSTAR,			10, MSR_TYPE_W },
++	{ MSR_IA32_APICBASE,		11, MSR_TYPE_R },
++	{ MSR_IA32_APICBASE,		12, MSR_TYPE_W },
++	{ MSR_EFER,			13, MSR_TYPE_R },
++	{ MSR_EFER,			14, MSR_TYPE_W },
++	{ MSR_IA32_SYSENTER_CS,		19, MSR_TYPE_W },
++	{ MSR_IA32_SYSENTER_EIP,	20, MSR_TYPE_W },
++	{ MSR_IA32_SYSENTER_ESP,	21, MSR_TYPE_W },
++	{ MSR_SYSCALL_MASK,		22, MSR_TYPE_W },
++	{ MSR_TSC_AUX,			23, MSR_TYPE_W },
++	{ MSR_IA32_SGXLEPUBKEYHASH0,	24, MSR_TYPE_W },
++	{ MSR_IA32_SGXLEPUBKEYHASH1,	24, MSR_TYPE_W },
++	{ MSR_IA32_SGXLEPUBKEYHASH2,	24, MSR_TYPE_W },
++	{ MSR_IA32_SGXLEPUBKEYHASH3,	24, MSR_TYPE_W },
++	{ MSR_IA32_XSS,			25, MSR_TYPE_W },
++	{ MSR_IA32_S_CET,		26, MSR_TYPE_W },
++	{ MSR_IA32_PL0_SSP,		27, MSR_TYPE_W },
++	{ MSR_IA32_PL1_SSP,		27, MSR_TYPE_W },
++	{ MSR_IA32_PL2_SSP,		27, MSR_TYPE_W },
++	{ MSR_IA32_PL3_SSP,		27, MSR_TYPE_W },
++	{ MSR_IA32_INT_SSP_TAB,		28, MSR_TYPE_W },
++};
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_hv_msr_intercepts);
++const unsigned int kvm_hv_nr_msr_intercepts = ARRAY_SIZE(kvm_hv_msr_intercepts);
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_hv_nr_msr_intercepts);
++
++#ifdef CONFIG_KVM_HYPERV
++/*
++ * The extended (CR/XCR/MSR) intercept bits that apply to an access the
++ * vCPU makes right now: plane 0 only (kvm_hv_reg_intercept_ext()), never
++ * for a nested (L2) guest and never in SMM, like hv_divert_dt_write().
++ */
++static u64 kvm_hv_reg_intercept_active(struct kvm_vcpu *vcpu)
++{
++	u64 ctl = kvm_hv_reg_intercept_ext(vcpu);
++
++	if (!ctl || is_guest_mode(vcpu) || is_smm(vcpu))
++		return 0;
++	return ctl;
++}
++
++/*
++ * The side-effect free checks of kvm_set_cr0()/kvm_set_cr4(): a write
++ * that would fault takes the normal path (and faults) instead of being
++ * reported to the higher VTL.
++ */
++static bool kvm_hv_cr_write_valid(struct kvm_vcpu *vcpu, int cr,
++				  unsigned long val)
++{
++	unsigned long old_cr4 = kvm_read_cr4(vcpu);
++
++	if (cr == 0) {
++		if (!kvm_is_valid_cr0(vcpu, val))
++			return false;
++#ifdef CONFIG_X86_64
++		if ((vcpu->arch.efer & EFER_LME) && !is_paging(vcpu) &&
++		    (val & X86_CR0_PG)) {
++			int cs_db, cs_l;
++
++			if (!is_pae(vcpu))
++				return false;
++			kvm_x86_call(get_cs_db_l_bits)(vcpu, &cs_db, &cs_l);
++			if (cs_l)
++				return false;
++		}
++#endif
++		if (!(val & X86_CR0_PG) &&
++		    (is_64_bit_mode(vcpu) || (old_cr4 & X86_CR4_PCIDE)))
++			return false;
++		if (!(val & X86_CR0_WP) && (old_cr4 & X86_CR4_CET))
++			return false;
++		return true;
++	}
++
++	if (!kvm_is_valid_cr4(vcpu, val))
++		return false;
++	if (is_long_mode(vcpu)) {
++		if (!(val & X86_CR4_PAE))
++			return false;
++		if ((val ^ old_cr4) & X86_CR4_LA57)
++			return false;
++	}
++	if ((val & X86_CR4_PCIDE) && !(old_cr4 & X86_CR4_PCIDE) &&
++	    ((kvm_read_cr3(vcpu) & X86_CR3_PCID_MASK) || !is_long_mode(vcpu)))
++		return false;
++	if ((val & X86_CR4_CET) && !kvm_is_cr0_bit_set(vcpu, X86_CR0_WP))
++		return false;
++	return true;
++}
++
++/*
++ * Is a guest write of @val (the full new value) to CR0/CR4 intercepted?
++ * Only when it changes a bit of the armed mask (MOV to CR0/CR4, CLTS and
++ * LMSW alike).  On true, *reg is the TLFS register name.
++ */
++static bool kvm_hv_cr_write_intercepted(struct kvm_vcpu *vcpu, int cr,
++					unsigned long val, u32 *reg)
++{
++	u64 ctl = kvm_hv_reg_intercept_active(vcpu);
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++
++	switch (cr) {
++	case 0:
++		if (!(ctl & HV_CR_ICPT_CR0_WRITE))
++			return false;
++		/* Compare what kvm_set_cr0() would load (ET forced on). */
++		if (!((((val | X86_CR0_ET) & ~CR0_RESERVED_BITS) ^
++		       kvm_read_cr0(vcpu)) & hv_vcpu->reg_intercept_cr0_mask))
++			return false;
++		*reg = KVM_HV_REG_INTERCEPT_REG_CR0;
++		break;
++	case 4:
++		if (!(ctl & HV_CR_ICPT_CR4_WRITE))
++			return false;
++		if (!((val ^ kvm_read_cr4(vcpu)) &
++		      hv_vcpu->reg_intercept_cr4_mask))
++			return false;
++		*reg = KVM_HV_REG_INTERCEPT_REG_CR4;
++		break;
++	default:
++		return false;
++	}
++	return kvm_hv_cr_write_valid(vcpu, cr, val);
++}
++
++/*
++ * Is a guest XSETBV intercepted?  Any valid XCR0 write is; the #GP
++ * conditions of kvm_emulate_xsetbv() keep priority.
++ */
++static bool kvm_hv_xcr_write_intercepted(struct kvm_vcpu *vcpu, u32 index,
++					 u64 xcr)
++{
++	if (!(kvm_hv_reg_intercept_active(vcpu) & HV_CR_ICPT_XCR0_WRITE))
++		return false;
++	if (index != XCR_XFEATURE_ENABLED_MASK ||
++	    kvm_x86_call(get_cpl)(vcpu) != 0)
++		return false;
++	return !kvm_check_xcr(vcpu, index, xcr);
++}
++
++/*
++ * Is a guest RDMSR/WRMSR of @msr intercepted?  IA32_MISC_ENABLE writes
++ * only when they change a bit of the armed mask; everything else
++ * whenever its bit is armed.
++ */
++static bool kvm_hv_msr_intercepted(struct kvm_vcpu *vcpu, u32 msr, u64 data,
++				   bool write)
++{
++	u64 ctl = kvm_hv_reg_intercept_active(vcpu);
++	u8 type = write ? MSR_TYPE_W : MSR_TYPE_R;
++	unsigned int i;
++
++	if (!(ctl & HV_CR_ICPT_MSR_MASK))
++		return false;
++
++	for (i = 0; i < kvm_hv_nr_msr_intercepts; i++) {
++		const struct kvm_hv_msr_intercept *e = &kvm_hv_msr_intercepts[i];
++
++		if (e->msr != msr || e->type != type)
++			continue;
++		if (!(ctl & BIT_ULL(e->bit)))
++			return false;
++		if (msr == MSR_IA32_MISC_ENABLE && write)
++			return (data ^ vcpu->arch.ia32_misc_enable_msr) &
++			       to_hv_vcpu(vcpu)->reg_intercept_misc_mask;
++		return true;
++	}
++	return false;
++}
++
++static void kvm_hv_reg_intercept_fill_exit(struct kvm_vcpu *vcpu, u8 kind,
++					   u32 reg, u64 base, u32 limit,
++					   u64 rip, u8 insn_len)
++{
++	struct kvm_run *run = vcpu->run;
++
++	run->exit_reason = KVM_EXIT_HYPERV;
++	run->hyperv.type = KVM_EXIT_HYPERV_REG_INTERCEPT;
++	run->hyperv.plane = vcpu->plane_level;
++	memset(&run->hyperv.u.reg_intercept, 0,
++	       sizeof(run->hyperv.u.reg_intercept));
++	run->hyperv.u.reg_intercept.reg = reg;
++	run->hyperv.u.reg_intercept.insn_len = insn_len;
++	run->hyperv.u.reg_intercept.pad[0] = kind;
++	run->hyperv.u.reg_intercept.base = base;
++	run->hyperv.u.reg_intercept.limit = limit;
++	run->hyperv.u.reg_intercept.rip = rip;
++}
++
++/*
++ * Intercepts taken from a VM exit (vendor code): RIP was not advanced and
++ * nothing is applied; the exit goes to userspace with RIP at the
++ * instruction.  Return true when the caller must return 0 (exit).
++ */
++bool kvm_hv_reg_intercept_cr(struct kvm_vcpu *vcpu, int cr,
++			     unsigned long val, u8 insn_len)
++{
++	u32 reg;
++
++	if (!kvm_hv_cr_write_intercepted(vcpu, cr, val, &reg))
++		return false;
++	kvm_hv_reg_intercept_fill_exit(vcpu, KVM_HV_REG_INTERCEPT_KIND_CR, reg,
++				       val, 0, kvm_rip_read(vcpu), insn_len);
++	return true;
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_hv_reg_intercept_cr);
++
++bool kvm_hv_reg_intercept_xsetbv(struct kvm_vcpu *vcpu, u8 insn_len)
++{
++	u64 xcr = kvm_read_edx_eax(vcpu);
++
++	if (!kvm_hv_xcr_write_intercepted(vcpu, kvm_rcx_read(vcpu), xcr))
++		return false;
++	kvm_hv_reg_intercept_fill_exit(vcpu, KVM_HV_REG_INTERCEPT_KIND_CR,
++				       KVM_HV_REG_INTERCEPT_REG_XFEM, xcr, 0,
++				       kvm_rip_read(vcpu), insn_len);
++	return true;
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_hv_reg_intercept_xsetbv);
++
++bool kvm_hv_reg_intercept_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data,
++			      bool write, u8 insn_len)
++{
++	if (!kvm_hv_msr_intercepted(vcpu, msr, data, write))
++		return false;
++	kvm_hv_reg_intercept_fill_exit(vcpu,
++				       write ? KVM_HV_REG_INTERCEPT_KIND_MSR_WRITE :
++					       KVM_HV_REG_INTERCEPT_KIND_MSR_READ,
++				       msr, write ? data : 0, 0,
++				       kvm_rip_read(vcpu), insn_len);
++	return true;
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_hv_reg_intercept_msr);
++
++/*
++ * Intercepts taken inside the emulator: record them like
++ * hv_divert_dt_write(); complete_hv_reg_intercept() puts RIP back at the
++ * instruction and builds the exit once the emulation call returns.
++ */
++static void hv_divert_emulated(struct x86_emulate_ctxt *ctxt, u8 kind,
++			       u32 reg, u64 base)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(emul_to_vcpu(ctxt));
++
++	hv_vcpu->reg_intercept.kind = kind;
++	hv_vcpu->reg_intercept.reg = reg;
++	hv_vcpu->reg_intercept.base = base;
++	hv_vcpu->reg_intercept.limit = 0;
++	hv_vcpu->reg_intercept.rip = ctxt->eip;
++	hv_vcpu->reg_intercept.insn_len = ctxt->_eip - ctxt->eip;
++	hv_vcpu->reg_intercept.pending = true;
++}
++#endif
++
++/*
++ * MOV to CR0/CR4, CLTS and LMSW (only those instructions; a task switch's
++ * CR0.TS update is not covered): divert the write into a register
++ * intercept exit when the higher VTL armed one.
++ */
++static bool emulator_divert_cr_write(struct x86_emulate_ctxt *ctxt, int cr,
++				     ulong val)
++{
++#ifdef CONFIG_KVM_HYPERV
++	struct kvm_vcpu *vcpu = emul_to_vcpu(ctxt);
++	unsigned long full;
++	u32 reg;
++
++	if (!kvm_hv_reg_intercept_ext(vcpu) || (cr != 0 && cr != 4))
++		return false;
++
++	/* The value emulator_set_cr() would hand to kvm_set_cr0/4(). */
++	full = mk_cr_64(cr ? kvm_read_cr4(vcpu) : kvm_read_cr0(vcpu), val);
++	if (!kvm_hv_cr_write_intercepted(vcpu, cr, full, &reg))
++		return false;
++	hv_divert_emulated(ctxt, KVM_HV_REG_INTERCEPT_KIND_CR, reg, full);
++	return true;
++#else
++	return false;
++#endif
++}
++
+ static void emulator_set_gdt(struct x86_emulate_ctxt *ctxt, struct desc_ptr *dt)
+ {
+ 	if (hv_divert_dt_write(ctxt, HV_X64_REGISTER_GDTR_ID, dt,
+@@ -9431,6 +9776,18 @@ static int emulator_get_msr_with_filter(struct x86_emulate_ctxt *ctxt,
+ 	struct kvm_vcpu *vcpu = emul_to_vcpu(ctxt);
+ 	int r;
+ 
++#ifdef CONFIG_KVM_HYPERV
++	/*
++	 * X86EMUL_IO_NEEDED: em_rdmsr() must not write RAX/RDX, and the
++	 * emulator neither writes registers back nor advances RIP.
++	 */
++	if (kvm_hv_msr_intercepted(vcpu, msr_index, 0, false)) {
++		hv_divert_emulated(ctxt, KVM_HV_REG_INTERCEPT_KIND_MSR_READ,
++				   msr_index, 0);
++		return X86EMUL_IO_NEEDED;
++	}
++#endif
++
+ 	r = kvm_emulate_msr_read(vcpu, msr_index, pdata);
+ 	if (r < 0)
+ 		return X86EMUL_UNHANDLEABLE;
+@@ -9454,6 +9811,15 @@ static int emulator_set_msr_with_filter(struct x86_emulate_ctxt *ctxt,
+ 	struct kvm_vcpu *vcpu = emul_to_vcpu(ctxt);
+ 	int r;
+ 
++#ifdef CONFIG_KVM_HYPERV
++	/* Nothing applied, nothing retired; see complete_hv_reg_intercept(). */
++	if (kvm_hv_msr_intercepted(vcpu, msr_index, data, true)) {
++		hv_divert_emulated(ctxt, KVM_HV_REG_INTERCEPT_KIND_MSR_WRITE,
++				   msr_index, data);
++		return X86EMUL_IO_NEEDED;
++	}
++#endif
++
+ 	r = kvm_emulate_msr_write(vcpu, msr_index, data);
+ 	if (r < 0)
+ 		return X86EMUL_UNHANDLEABLE;
+@@ -9580,6 +9946,14 @@ static int emulator_get_xcr(struct x86_emulate_ctxt *ctxt, u32 index, u64 *xcr)
+ 
+ static int emulator_set_xcr(struct x86_emulate_ctxt *ctxt, u32 index, u64 xcr)
+ {
++#ifdef CONFIG_KVM_HYPERV
++	/* Reported as written; complete_hv_reg_intercept() rewinds RIP. */
++	if (kvm_hv_xcr_write_intercepted(emul_to_vcpu(ctxt), index, xcr)) {
++		hv_divert_emulated(ctxt, KVM_HV_REG_INTERCEPT_KIND_CR,
++				   KVM_HV_REG_INTERCEPT_REG_XFEM, xcr);
++		return 0;
++	}
++#endif
+ 	return __kvm_set_xcr(emul_to_vcpu(ctxt), index, xcr);
+ }
+ 
+@@ -9628,6 +10002,7 @@ static const struct x86_emulate_ops emulate_ops = {
+ 	.get_segment         = emulator_get_segment,
+ 	.set_segment         = emulator_set_segment,
+ 	.divert_seg_write    = emulator_divert_seg_write,
++	.divert_cr_write     = emulator_divert_cr_write,
+ 	.get_cached_segment_base = emulator_get_cached_segment_base,
+ 	.get_gdt             = emulator_get_gdt,
+ 	.get_idt	     = emulator_get_idt,
+@@ -10162,15 +10537,12 @@ static int complete_hv_reg_intercept(struct kvm_vcpu *vcpu)
+ 	 * against the probe site).
+ 	 */
+ 	kvm_rip_write(vcpu, hv_vcpu->reg_intercept.rip);
+-	vcpu->run->exit_reason = KVM_EXIT_HYPERV;
+-	vcpu->run->hyperv.type = KVM_EXIT_HYPERV_REG_INTERCEPT;
+-	vcpu->run->hyperv.plane = vcpu->plane_level;
+-	vcpu->run->hyperv.u.reg_intercept.reg = hv_vcpu->reg_intercept.reg;
+-	vcpu->run->hyperv.u.reg_intercept.insn_len =
+-		hv_vcpu->reg_intercept.insn_len;
+-	vcpu->run->hyperv.u.reg_intercept.base = hv_vcpu->reg_intercept.base;
+-	vcpu->run->hyperv.u.reg_intercept.limit = hv_vcpu->reg_intercept.limit;
+-	vcpu->run->hyperv.u.reg_intercept.rip = hv_vcpu->reg_intercept.rip;
++	kvm_hv_reg_intercept_fill_exit(vcpu, hv_vcpu->reg_intercept.kind,
++				       hv_vcpu->reg_intercept.reg,
++				       hv_vcpu->reg_intercept.base,
++				       hv_vcpu->reg_intercept.limit,
++				       hv_vcpu->reg_intercept.rip,
++				       hv_vcpu->reg_intercept.insn_len);
+ 	return 0;
+ }
+ #endif
+@@ -10904,6 +11276,8 @@ int kvm_x86_vendor_init(struct kvm_x86_init_ops *ops)
+ 
+ 	kvm_caps.supported_quirks = KVM_X86_VALID_QUIRKS;
+ 	kvm_caps.inapplicable_quirks = KVM_X86_CONDITIONAL_QUIRKS;
++	/* Vendor hardware_setup() adds what it can intercept beyond the DTs. */
++	kvm_caps.supported_hv_reg_intercepts = HV_CR_ICPT_DT_MASK;
+ 
+ 	rdmsrq_safe(MSR_EFER, &kvm_host.efer);
+ 
+diff --git a/arch/x86/kvm/x86.h b/arch/x86/kvm/x86.h
+index 6f580fad03c4e2ba92104a068a5895c454cc8f3f..87fd529c36078c29437d08ae6093947b6ebfdd17 100644
+--- a/arch/x86/kvm/x86.h
++++ b/arch/x86/kvm/x86.h
+@@ -37,6 +37,9 @@ struct kvm_caps {
+ 
+ 	u64 supported_quirks;
+ 	u64 inapplicable_quirks;
++
++	/* HvRegisterCrInterceptControl bits KVM_CAP_HYPERV_REG_INTERCEPT2 takes */
++	u64 supported_hv_reg_intercepts;
+ };
+ 
+ struct kvm_host_values {
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 80fd87320313c19acf062b321bcfc7a1333a4cd6..b57977cb7ea3483bc33b5a9e8a6ef20886375fbc 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1123,6 +1123,33 @@ struct kvm_enable_cap {
+ #define KVM_HYPERV_VTL_SWITCH_VALID_FLAGS	(KVM_HYPERV_VTL_SWITCH_ENABLE | \
+ 						 KVM_HYPERV_VTL_SWITCH_XSTATE)
+ #define KVM_CAP_HYPERV_REG_INTERCEPT 254
++/*
++ * Hyper-V VTL register intercepts beyond the descriptor tables (0110k).
++ * KVM_CHECK_EXTENSION(KVM_CAP_HYPERV_REG_INTERCEPT2) returns the
++ * HvRegisterCrInterceptControl bits the kernel can intercept (0 without
++ * CONFIG_KVM_HYPERV).  KVM_ENABLE_CAP(KVM_CAP_HYPERV_REG_INTERCEPT2) on a
++ * plane-0 vCPU fd arms them: args[0] = HvRegisterCrInterceptControl (bits
++ * outside the supported mask: -EINVAL), args[1] = CR0 mask, args[2] = CR4
++ * mask, args[3] = IA32_MISC_ENABLE mask; args[0] = 0 disarms.  The legacy
++ * KVM_ENABLE_CAP(KVM_CAP_HYPERV_REG_INTERCEPT) keeps its meaning: only the
++ * descriptor-table bits of args[0] act, and it clears the extended state.
++ *
++ * Exits reuse KVM_EXIT_HYPERV_REG_INTERCEPT; u.reg_intercept.pad[0] holds
++ * the kind.  RIP is left at the intercepted instruction, nothing is
++ * applied; rip/insn_len describe the instruction.
++ *   DT:        reg = HvX64Register{Gdtr,Idtr,Ldtr,Tr}, base/limit as before.
++ *   CR:        reg = HvX64RegisterCr0 / Cr4 / Xfem, base = full new value.
++ *   MSR_WRITE: reg = MSR index, base = EDX:EAX.
++ *   MSR_READ:  reg = MSR index, base = 0.
++ */
++#define KVM_CAP_HYPERV_REG_INTERCEPT2 272
++#define KVM_HV_REG_INTERCEPT_KIND_DT		0
++#define KVM_HV_REG_INTERCEPT_KIND_CR		1
++#define KVM_HV_REG_INTERCEPT_KIND_MSR_WRITE	2
++#define KVM_HV_REG_INTERCEPT_KIND_MSR_READ	3
++#define KVM_HV_REG_INTERCEPT_REG_CR0		0x00040000
++#define KVM_HV_REG_INTERCEPT_REG_CR4		0x00040003
++#define KVM_HV_REG_INTERCEPT_REG_XFEM		0x00080001
+ #define KVM_CAP_HYPERV_TLB_FLUSH_INHIBIT 255
+ #define KVM_CAP_TRANSLATE2 256
+ #define KVM_CAP_PLANE_MEMORY_OVERLAYS 257

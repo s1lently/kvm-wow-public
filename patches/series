@@ -1,0 +1,16 @@
+0001-kvm-vsm-planes.patch
+0002-amd-svm-planes.patch
+0003-intel-vmx-planes.patch
+0004-hyperv-vtl-lifecycle.patch
+0005-hvci-intel-ept-mbec.patch
+0006-wsl2-hyperv-exits.patch
+0007-kdp-page-permissions.patch
+0008-wsl2-child-partitions.patch
+0009-child-mmu-and-supervisor-shadow-stacks.patch
+0010-sandbox-child-vsm.patch
+0011-hyperv-interrupts-and-input-validation.patch
+0012-vtl-register-protection.patch
+0013-child-interrupt-delivery.patch
+0014-vtl-permission-ordering.patch
+0015-vtl-emulation-access-checks.patch
+0016-kdp-dma-permission-sync.patch

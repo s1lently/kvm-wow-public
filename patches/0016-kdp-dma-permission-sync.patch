@@ -1,0 +1,216 @@
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index 700318921954bcad741b6596400c854ed095dbe6..5a7574642a16528521aa7fd786892527009ca7d4 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -3438,11 +3438,32 @@ static u64 kvm_hv_vtl_prot_sync_seq(struct kvm *kvm)
+ 	       READ_ONCE(kvm->prot_dirty.seq);
+ }
+ 
+-static bool kvm_hv_vtl_prot_sync_due(struct kvm *kvm, u64 seq0)
++static bool kvm_hv_vtl_prot_sync_due(struct kvm_vcpu *vcpu, u64 seq0)
+ {
+-	return (READ_ONCE(to_kvm_hv(kvm)->vtl_prot_flags) &
+-		KVM_HYPERV_VTL_PROT_SYNC_EXIT) &&
+-	       kvm_hv_vtl_prot_sync_seq(kvm) != seq0;
++	struct kvm *kvm = vcpu->kvm;
++	u64 f = READ_ONCE(to_kvm_hv(kvm)->vtl_prot_flags);
++
++	if (!(f & KVM_HYPERV_VTL_PROT_SYNC_EXIT))
++		return false;
++	/*
++	 * boot-hv 0150k SYNC_DMA: exactly the passes that changed NR/NW
++	 * themselves (the log is narrowed to NR/NW, so every recorded run is
++	 * one); other VPs' passes exit on their own.  Otherwise as before:
++	 * any marked change since the pass began.
++	 */
++	if (f & KVM_HYPERV_VTL_PROT_SYNC_DMA)
++		return vcpu->common->prot_pass.nruns != 0;
++	return kvm_hv_vtl_prot_sync_seq(kvm) != seq0;
++}
++
++static void kvm_hv_vtl_prot_pass_arm(struct kvm_vcpu *vcpu, bool on)
++{
++	if (on) {
++		vcpu->common->prot_pass.first = U64_MAX;
++		vcpu->common->prot_pass.last = 0;
++		vcpu->common->prot_pass.nruns = 0;
++	}
++	WRITE_ONCE(vcpu->common->prot_pass.armed, on);
+ }
+ 
+ /*
+@@ -3464,6 +3485,22 @@ static int kvm_hv_vtl_prot_sync_exit(struct kvm_vcpu *vcpu,
+ 	vcpu->run->hyperv.u.hcall.params[0] = hc->ingpa;
+ 	vcpu->run->hyperv.u.hcall.params[1] = hc->outgpa;
+ 	vcpu->run->hyperv.u.hcall.result = result;
++	/* boot-hv 0150k: what this pass changed (prot_sync overlays hcall) */
++	if (vcpu->common->prot_pass.nruns) {
++		vcpu->run->hyperv.u.prot_sync.gfn_first =
++			vcpu->common->prot_pass.first;
++		vcpu->run->hyperv.u.prot_sync.gfn_last =
++			vcpu->common->prot_pass.last;
++		vcpu->run->hyperv.u.prot_sync.nruns =
++			vcpu->common->prot_pass.nruns;
++		vcpu->run->hyperv.u.prot_sync.flags =
++			KVM_HYPERV_PROT_SYNC_F_RANGE;
++	} else {
++		vcpu->run->hyperv.u.prot_sync.gfn_first = 0;
++		vcpu->run->hyperv.u.prot_sync.gfn_last = 0;
++		vcpu->run->hyperv.u.prot_sync.nruns = 0;
++		vcpu->run->hyperv.u.prot_sync.flags = 0;
++	}
+ 	if (cont) {
+ 		vcpu->arch.complete_userspace_io =
+ 			kvm_hv_vtl_prot_sync_continue;
+@@ -4555,6 +4592,10 @@ int kvm_hv_set_vtl_prot_flags(struct kvm *kvm, u64 flags)
+ 	if ((flags & KVM_HYPERV_VTL_PROT_SSS) &&
+ 	    !(kvm_supported_mem_attributes(kvm) & KVM_MEMORY_ATTRIBUTE_SSS))
+ 		return -EINVAL;
++	/* boot-hv 0150k: one exit policy */
++	if ((flags & KVM_HYPERV_VTL_PROT_SYNC_DMA) &&
++	    (flags & KVM_HYPERV_VTL_PROT_SYNC_RELAX))
++		return -EINVAL;
+ 
+ 	mutex_lock(&hv->vtl_prot_lock);
+ 	/* Deferred protections would be stranded once the VMM owns 0xc. */
+@@ -4571,7 +4612,8 @@ int kvm_hv_set_vtl_prot_flags(struct kvm *kvm, u64 flags)
+ 		WRITE_ONCE(hv->vtl_prot_flags, flags);
+ 		/* agent-kdp2: SYNC_RELAX also narrows the dirty log to NR/NW */
+ 		WRITE_ONCE(kvm->prot_dirty.dma_only,
+-			   !!(flags & KVM_HYPERV_VTL_PROT_SYNC_RELAX));
++			   !!(flags & (KVM_HYPERV_VTL_PROT_SYNC_RELAX |
++				       KVM_HYPERV_VTL_PROT_SYNC_DMA)));
+ 	}
+ 	mutex_unlock(&hv->vtl_prot_lock);
+ 	return r;
+@@ -4973,16 +5015,19 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 		if ((READ_ONCE(to_kvm_hv(vcpu->kvm)->vtl_prot_flags) &
+ 		     KVM_HYPERV_VTL_PROT_INKERNEL) && !is_guest_mode(vcpu)) {
+ 			u64 seq0 = kvm_hv_vtl_prot_sync_seq(vcpu->kvm);
++			int pr;
+ 
+-			switch (kvm_hv_modify_vtl_protection_mask(vcpu, &hc,
+-								  &ret)) {
++			kvm_hv_vtl_prot_pass_arm(vcpu, true);
++			pr = kvm_hv_modify_vtl_protection_mask(vcpu, &hc, &ret);
++			kvm_hv_vtl_prot_pass_arm(vcpu, false);
++			switch (pr) {
+ 			case KVM_HV_VTL_PROT_DONE:
+-				if (kvm_hv_vtl_prot_sync_due(vcpu->kvm, seq0))
++				if (kvm_hv_vtl_prot_sync_due(vcpu, seq0))
+ 					return kvm_hv_vtl_prot_sync_exit(vcpu,
+ 							&hc, ret, false);
+ 				goto hypercall_complete;
+ 			case KVM_HV_VTL_PROT_CONTINUE:
+-				if (kvm_hv_vtl_prot_sync_due(vcpu->kvm, seq0))
++				if (kvm_hv_vtl_prot_sync_due(vcpu, seq0))
+ 					return kvm_hv_vtl_prot_sync_exit(vcpu,
+ 							&hc, 0, true);
+ 				return 1;
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index 3141bc0cb13ed35d1144e9499d52762e76ffbbb9..6a606f1efa6ba6006a8bfce65dcd07ae16ccccdc 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -359,6 +359,17 @@ struct kvm_vcpu_common {
+ 
+ 	struct kvm_vcpu *vcpus[KVM_MAX_PLANES];
+ 
++	/*
++	 * boot-hv 0150k: plane-0 gfns marked in the change log by the
++	 * in-kernel ModifyVtlProtectionMask pass this VP is running (armed
++	 * only around the pass; written only by this VP's thread).
++	 */
++	struct {
++		bool armed;
++		u32 nruns;
++		u64 first, last;
++	} prot_pass;
++
+ 	/* Locks */
+ 	int ____srcu_idx; /* Don't use this directly.  You've been warned. */
+ #ifdef CONFIG_PROVE_RCU
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 167158a6e0bf7b8cb038bec0c5320b06f914f2e4..ff9f1206dc5bdc1c5e5a6de35c29fc5714ca9c31 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -111,6 +111,7 @@ struct kvm_hyperv_exit {
+  * completes (or continues with its next batch).
+  */
+ #define KVM_EXIT_HYPERV_PROT_SYNC      6
++#define KVM_HYPERV_PROT_SYNC_F_RANGE   (1u << 0)
+ 	__u32 type;
+ 	__u32 plane;
+ 	union {
+@@ -126,6 +127,23 @@ struct kvm_hyperv_exit {
+ 			__u64 result;
+ 			__u64 params[2];
+ 		} hcall;
++		/*
++		 * boot-hv 0150k: KVM_EXIT_HYPERV_PROT_SYNC.  input/result/params
++		 * overlay u.hcall.  With KVM_HYPERV_PROT_SYNC_F_RANGE set in
++		 * flags, [gfn_first, gfn_last] covers every plane-0 gfn whose
++		 * attributes THIS pass changed (only the NR/NW-changing ones
++		 * under SYNC_DMA / SYNC_RELAX), nruns runs of them: userspace
++		 * may re-read just that range instead of the whole change log.
++		 */
++		struct {
++			__u64 input;
++			__u64 result;
++			__u64 params[2];
++			__u64 gfn_first;
++			__u64 gfn_last;
++			__u32 flags;
++			__u32 nruns;
++		} prot_sync;
+ 		struct {
+ 			__u32 reg;
+ 			__u8 insn_len;
+@@ -1280,6 +1298,15 @@ struct kvm_hv_gfn_age {
+  * (a later flags value without it is refused with -EBUSY).
+  */
+ #define KVM_HYPERV_VTL_PROT_HOST_LAYER		(1ULL << 7)
++/*
++ * boot-hv 0150k: with SYNC_EXIT, the KVM_GET_PLANE_PROT dirty log only
++ * records changes of the DMA-relevant bits (NR, NW) -- as SYNC_RELAX -- but
++ * the exit is taken for EVERY such change of the pass, relaxation or
++ * tightening (the SYNC_EXIT guarantee for device views, without exits for
++ * NX/MBEC/SSS-only changes), and only for passes that changed something
++ * themselves.  Exclusive with SYNC_RELAX.
++ */
++#define KVM_HYPERV_VTL_PROT_SYNC_DMA		(1ULL << 8)
+ #define KVM_HYPERV_VTL_PROT_VALID_FLAGS	(KVM_HYPERV_VTL_PROT_INKERNEL | \
+ 					 KVM_HYPERV_VTL_PROT_SKIP_PLANE_OVERLAYS | \
+ 					 KVM_HYPERV_VTL_PROT_RELAXED_SYNC | \
+@@ -1287,7 +1314,8 @@ struct kvm_hv_gfn_age {
+ 					 KVM_HYPERV_VTL_PROT_SSS | \
+ 					 KVM_HYPERV_VTL_PROT_SYNC_EXIT | \
+ 					 KVM_HYPERV_VTL_PROT_SYNC_RELAX | \
+-					 KVM_HYPERV_VTL_PROT_HOST_LAYER)
++					 KVM_HYPERV_VTL_PROT_HOST_LAYER | \
++					 KVM_HYPERV_VTL_PROT_SYNC_DMA)
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index d3c4e56b8058d1b1896956ded249b2dbdaa04897..1f127531d1cb364af0f7c56c9ef5919ddf779962 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -3421,6 +3421,18 @@ static void kvm_prot_dirty_mark(struct kvm *kvm, gfn_t start, gfn_t end,
+ 		return;
+ 	if (READ_ONCE(kvm->prot_dirty.dma_only) && !dma)
+ 		return;		/* NX/SSS/... only: no device view changes */
++	{
++		/* boot-hv 0150k: what the running VP's 0xc pass changed */
++		struct kvm_vcpu *v = kvm_get_running_vcpu();
++
++		if (v && v->kvm == kvm && v->common->prot_pass.armed) {
++			typeof(v->common->prot_pass) *pp = &v->common->prot_pass;
++
++			pp->first = min_t(u64, pp->first, start);
++			pp->last = max_t(u64, pp->last, end - 1);
++			pp->nruns++;
++		}
++	}
+ 	spin_lock(&kvm->prot_dirty.lock);
+ 	if (kvm->prot_dirty.bitmap && first < kvm->prot_dirty.nbits) {
+ 		bitmap_set(kvm->prot_dirty.bitmap, first,

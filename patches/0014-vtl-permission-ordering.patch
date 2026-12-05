@@ -1,0 +1,103 @@
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 1986bb81eaa41b4665a8aac59a2d2461294338e6..02b0d1aab570f4c0489b2bb3716b8e0735b8297a 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -5114,7 +5114,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 		break;
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ 	case KVM_CAP_MEMORY_ATTRIBUTES_FAST:	/* 0028b */
+-		r = KVM_SET_MEMORY_ATTRIBUTES_FAST;
++		r = KVM_SET_MEMORY_ATTRIBUTES_FAST |
++		    KVM_SET_MEMORY_ATTRIBUTES_NOSYNC |	/* 0130k */
++		    KVM_SET_MEMORY_ATTRIBUTES_SYNC;
+ 		break;
+ #endif
+ 	case KVM_CAP_X86_APIC_BUS_CYCLES_NS:
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 8103ca25ed3e77fdeb703ecc6c9bf736c8919c3e..e929b2b7d568fd0babcbff2a79a1ee04443f9f68 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1972,6 +1972,22 @@ struct kvm_memory_attributes {
+  * VTL layer of the fd's plane.  Refused without the layers.
+  */
+ #define KVM_SET_MEMORY_ATTRIBUTES_HOST	(1ULL << 1)
++/*
++ * agent-cvsmperf 0130k: deferred SRCU grace period.  A change that needs
++ * one (a protection gained, or lost without _FAST) is fully applied to the
++ * SPTEs and TLBs when the call returns, but with _NOSYNC the call does not
++ * wait for the readers that looked at the old attributes outside the MMU
++ * (gfn->hva caches, emulated accesses) to finish.  The VMM must issue one
++ * KVM_SET_MEMORY_ATTRIBUTES with only _SYNC set (address, size and
++ * attributes 0, on the VM fd or any plane fd) before it reports the change
++ * as complete to the guest; that call waits for one grace period, which
++ * covers every _NOSYNC change made before it.  Lets a VMM apply many
++ * ranges (Hyper-V ModifyVtlProtectionMask / MapGpaPages lists, both
++ * planes) with one grace period, and wait for it outside its own locks.
++ * KVM_CAP_MEMORY_ATTRIBUTES_FAST reports both flags.
++ */
++#define KVM_SET_MEMORY_ATTRIBUTES_NOSYNC	(1ULL << 2)
++#define KVM_SET_MEMORY_ATTRIBUTES_SYNC	(1ULL << 3)
+ 
+ #define KVM_MEMORY_ATTRIBUTE_NR		       (1ULL << 0)
+ #define KVM_MEMORY_ATTRIBUTE_NW		       (1ULL << 1)
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index b01abedf2c1c0aeccab6f8bac69e3e6d697f0455..d3c4e56b8058d1b1896956ded249b2dbdaa04897 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -3275,10 +3275,12 @@ static int kvm_attr_layers_plane_created(struct kvm *kvm, unsigned int id)
+  * KVM_SET_MEMORY_ATTRIBUTES_FAST): skip unchanged ranges, and let pure
+  * loosenings skip the zap, the flush and the SRCU grace period, as the
+  * in-kernel callers (kvm_plane_set_mem_attributes_locked) already do.
++ * @nosync (agent-cvsmperf 0130k, KVM_SET_MEMORY_ATTRIBUTES_NOSYNC): leave
++ * the SRCU grace period to a later KVM_SET_MEMORY_ATTRIBUTES_SYNC call.
+  */
+ static int kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 					gfn_t end, unsigned long attributes,
+-					bool fast, bool host)
++					bool fast, bool host, bool nosync)
+ {
+ 	struct kvm *kvm = plane->kvm;
+ 	bool sync = false;
+@@ -3294,7 +3296,7 @@ static int kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 		r = __kvm_plane_set_mem_attributes(plane, start, end, attributes,
+ 						   fast, &sync);
+ 	mutex_unlock(&kvm->slots_lock);
+-	if (sync)
++	if (sync && !nosync)
+ 		synchronize_srcu_expedited(&kvm->srcu);
+ 
+ 	return r;
+@@ -3690,8 +3692,21 @@ static int kvm_vm_ioctl_set_mem_attributes(struct kvm_plane *plane,
+ 	gfn_t start, end;
+ 
+ 	if (attrs->flags & ~(KVM_SET_MEMORY_ATTRIBUTES_FAST |
+-			     KVM_SET_MEMORY_ATTRIBUTES_HOST))
++			     KVM_SET_MEMORY_ATTRIBUTES_HOST |
++			     KVM_SET_MEMORY_ATTRIBUTES_NOSYNC |
++			     KVM_SET_MEMORY_ATTRIBUTES_SYNC))
+ 		return -EINVAL;
++	/*
++	 * agent-cvsmperf 0130k: the grace period owed by earlier _NOSYNC
++	 * changes of this VM (any plane), nothing else.
++	 */
++	if (attrs->flags & KVM_SET_MEMORY_ATTRIBUTES_SYNC) {
++		if (attrs->flags != KVM_SET_MEMORY_ATTRIBUTES_SYNC ||
++		    attrs->address || attrs->size || attrs->attributes)
++			return -EINVAL;
++		synchronize_srcu_expedited(&kvm->srcu);
++		return 0;
++	}
+ 	/* 0050k K3: the HOST layer is written through the VM fd only */
+ 	if ((attrs->flags & KVM_SET_MEMORY_ATTRIBUTES_HOST) && plane->level)
+ 		return -EINVAL;
+@@ -3721,7 +3736,9 @@ static int kvm_vm_ioctl_set_mem_attributes(struct kvm_plane *plane,
+ 					    attrs->flags &
+ 					    KVM_SET_MEMORY_ATTRIBUTES_FAST,
+ 					    attrs->flags &
+-					    KVM_SET_MEMORY_ATTRIBUTES_HOST);
++					    KVM_SET_MEMORY_ATTRIBUTES_HOST,
++					    attrs->flags &
++					    KVM_SET_MEMORY_ATTRIBUTES_NOSYNC);
+ }
+ #endif /* CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES */
+ 

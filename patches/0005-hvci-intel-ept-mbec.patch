@@ -1,0 +1,896 @@
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index 0a8df8a82306150c33bd58754087992b8d6af606..fba5bf852c2366dee52672023a4484ca3c53f8e1 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -298,7 +298,14 @@ enum x86_intercept_stage;
+  * when the guest was accessing private memory.
+  */
+ #define PFERR_PRIVATE_ACCESS   BIT_ULL(49)
+-#define PFERR_SYNTHETIC_MASK   (PFERR_IMPLICIT_ACCESS | PFERR_PRIVATE_ACCESS)
++/*
++ * MBEC_USER is a KVM-defined flag: with mode-based execute control active,
++ * the faulting instruction fetch was to a user-mode linear address, i.e.
++ * the EPT XU bit (not XS) decided it.  Only meaningful with FETCH.
++ */
++#define PFERR_MBEC_USER_MASK   BIT_ULL(50)
++#define PFERR_SYNTHETIC_MASK   (PFERR_IMPLICIT_ACCESS | PFERR_PRIVATE_ACCESS | \
++				PFERR_MBEC_USER_MASK)
+ 
+ #define PWALK_SET_ACCESSED	BIT(0)
+ #define PWALK_SET_DIRTY	BIT(1)
+@@ -2561,6 +2568,10 @@ void kvm_configure_mmu(bool enable_tdp, int tdp_forced_root_level,
+ 
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ #define kvm_arch_has_memory_protection_attributes(kvm) (!(kvm) || !(kvm)->arch.has_private_mem)
++/* EPT with mode-based execute control in use (set by kvm_mmu_set_ept_masks()). */
++extern bool kvm_mbec_enabled;
++#define kvm_arch_has_split_exec_attributes(kvm) \
++	(kvm_arch_has_memory_protection_attributes(kvm) && READ_ONCE(kvm_mbec_enabled))
+ #define kvm_arch_has_private_mem(kvm) (!(kvm) || (kvm)->arch.has_private_mem)
+ #endif
+ 
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index 56ef4fd932bc9e7ab464a23835897caedac71dd5..b490da8f5f5775c981e3383b4ca600031d66a8cd 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -3646,6 +3646,33 @@ static int kvm_hv_vtl_prot_apply(struct kvm *kvm, unsigned int target,
+ 	return 0;
+ }
+ 
++/*
++ * HV_MAP_GPA_* -> KVM_MEMORY_ATTRIBUTE_*.  With @split, kernel- and
++ * user-mode execute are kept apart (MBEC); e.g. HVCI's default VTL0 mask
++ * 0xb (R|W|UX) becomes NX_KERNEL, 0x5 (R|KX) NX_USER, 0xd (R|KX|UX) only
++ * NW.  Without it either execute bit means "executable" (pre-MBEC
++ * behaviour, which leaves 0xb kernel-executable).  Must match QEMU's
++ * hv_vsm_map_flags_to_attrs().
++ */
++static unsigned long kvm_hv_map_flags_to_attrs(u32 map_flags, bool split)
++{
++	bool kx = map_flags & HV_MAP_GPA_KERNEL_EXECUTABLE;
++	bool ux = map_flags & HV_MAP_GPA_USER_EXECUTABLE;
++	unsigned long attrs = 0;
++
++	if (!(map_flags & HV_MAP_GPA_READABLE))
++		attrs |= KVM_MEMORY_ATTRIBUTE_NR;
++	if (!(map_flags & HV_MAP_GPA_WRITABLE))
++		attrs |= KVM_MEMORY_ATTRIBUTE_NW;
++	if (!kx && !ux)
++		attrs |= KVM_MEMORY_ATTRIBUTE_NX;
++	else if (split && !kx)
++		attrs |= KVM_MEMORY_ATTRIBUTE_NX_KERNEL;
++	else if (split && !ux)
++		attrs |= KVM_MEMORY_ATTRIBUTE_NX_USER;
++	return attrs;
++}
++
+ static enum kvm_hv_vtl_prot_result
+ kvm_hv_modify_vtl_protection_mask(struct kvm_vcpu *vcpu,
+ 				  struct kvm_hv_hcall *hc, u64 *result)
+@@ -3724,12 +3751,8 @@ kvm_hv_modify_vtl_protection_mask(struct kvm_vcpu *vcpu,
+ 		if (gfns[i] > KVM_HV_VTL_PROT_MAX_GFN)
+ 			goto forward;
+ 
+-	if (!(in.map_flags & HV_MAP_GPA_READABLE))
+-		attrs |= KVM_MEMORY_ATTRIBUTE_NR;
+-	if (!(in.map_flags & HV_MAP_GPA_WRITABLE))
+-		attrs |= KVM_MEMORY_ATTRIBUTE_NW;
+-	if (!(in.map_flags & HV_MAP_GPA_EXECUTABLE))
+-		attrs |= KVM_MEMORY_ATTRIBUTE_NX;
++	attrs = kvm_hv_map_flags_to_attrs(in.map_flags,
++			READ_ONCE(hv->vtl_prot_flags) & KVM_HYPERV_VTL_PROT_SPLIT_EXEC);
+ 
+ 	/*
+ 	 * slots_lock (and vtl_prot_lock, whose holders take slots_lock) must
+@@ -3835,6 +3858,9 @@ int kvm_hv_set_vtl_prot_flags(struct kvm *kvm, u64 flags)
+ 		return -EINVAL;
+ 	if (!(kvm_supported_mem_attributes(kvm) & KVM_MEMORY_ATTRIBUTE_PROT))
+ 		return -EINVAL;
++	if ((flags & KVM_HYPERV_VTL_PROT_SPLIT_EXEC) &&
++	    !(kvm_supported_mem_attributes(kvm) & KVM_MEMORY_ATTRIBUTE_NX_KERNEL))
++		return -EINVAL;
+ 
+ 	mutex_lock(&hv->vtl_prot_lock);
+ 	/* Deferred protections would be stranded once the VMM owns 0xc. */
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+index 0b69e99dd8a2208fe22833b9fcda3a5f223ab907..3a30015d94139faccd814bdc5b98dfa7ed740c6e 100644
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -102,6 +102,16 @@ static inline bool kvm_hv_hypercall_enabled(struct kvm_vcpu *vcpu)
+ }
+ 
+ int kvm_hv_hypercall(struct kvm_vcpu *vcpu);
++
++/* True if @gfn is the enabled hypercall page of @vcpu's plane (VTL). */
++static inline bool kvm_hv_is_hypercall_gfn(struct kvm_vcpu *vcpu, gfn_t gfn)
++{
++	u64 msr = READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_hypercall[vcpu->plane_level]);
++
++	return (msr & HV_X64_MSR_HYPERCALL_ENABLE) &&
++	       gpa_to_gfn(msr & HV_X64_MSR_HYPERCALL_PAGE_ADDRESS_MASK) == gfn;
++}
++
+ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 				struct kvm_vcpu *target);
+ bool kvm_hv_vtl_entry_blocked(struct kvm_vcpu *target);
+@@ -315,6 +325,10 @@ static inline int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ {
+ 	return HV_STATUS_ACCESS_DENIED;
+ }
++static inline bool kvm_hv_is_hypercall_gfn(struct kvm_vcpu *vcpu, gfn_t gfn)
++{
++	return false;
++}
+ static inline void kvm_hv_vcpu_purge_flush_tlb(struct kvm_vcpu *vcpu) {}
+ static inline bool kvm_hv_synic_has_vector(struct kvm_vcpu *vcpu, int vector)
+ {
+diff --git a/arch/x86/kvm/mmu.h b/arch/x86/kvm/mmu.h
+index d1a5dd850256f2a1c9d852476ff43878110b99e2..315e5916bd64a5f87986c24c96a91f99fd1c0884 100644
+--- a/arch/x86/kvm/mmu.h
++++ b/arch/x86/kvm/mmu.h
+@@ -46,6 +46,20 @@ extern bool __read_mostly enable_mmio_caching;
+  */
+ #define ACC_READ_MASK    BIT(3)
+ 
++/*
++ * User-mode execute permission (EPT XU, bit 10, with mode-based execute
++ * control).  Like ACC_READ_MASK it lives only in host_access/gfn
++ * protections, never in a role or a guest PTE's access: there,
++ * ACC_EXEC_MASK means "executable" and is split at SPTE creation into
++ * XS = EXEC && host EXEC, XU = EXEC && host USER_EXEC.  Without MBEC the
++ * bit is ignored (shadow_xu_mask == 0).
++ *
++ * Every host_access must start from ACC_HOST_ALL: an initial value without
++ * ACC_USER_EXEC_MASK would map pages user-non-executable on MBEC hosts.
++ */
++#define ACC_USER_EXEC_MASK BIT(4)
++#define ACC_HOST_ALL     (ACC_ALL | ACC_USER_EXEC_MASK)
++
+ #define PT64_ROOT_5LEVEL 5
+ #define PT64_ROOT_4LEVEL 4
+ #define PT32_ROOT_LEVEL 2
+@@ -95,7 +109,7 @@ u8 kvm_mmu_get_max_tdp_level(void);
+ void kvm_mmu_set_mmio_spte_mask(u64 mmio_value, u64 mmio_mask, u64 access_mask);
+ void kvm_mmu_set_mmio_spte_value(struct kvm *kvm, u64 mmio_value);
+ void kvm_mmu_set_me_spte_mask(u64 me_value, u64 me_mask);
+-void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only);
++void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only, bool has_mbec);
+ 
+ void kvm_init_mmu(struct kvm_vcpu *vcpu);
+ void kvm_init_shadow_npt_mmu(struct kvm_vcpu *vcpu, unsigned long cr0,
+diff --git a/arch/x86/kvm/mmu/mmu.c b/arch/x86/kvm/mmu/mmu.c
+index 5a0357532324cff9dca523358912495c298a1b35..f869fe85e5522b8b802b1dd4a6ac6045f6c60366 100644
+--- a/arch/x86/kvm/mmu/mmu.c
++++ b/arch/x86/kvm/mmu/mmu.c
+@@ -28,6 +28,7 @@
+ #include "page_track.h"
+ #include "cpuid.h"
+ #include "spte.h"
++#include "hyperv.h"
+ 
+ #include <linux/kvm_host.h>
+ #include <linux/types.h>
+@@ -3061,7 +3062,7 @@ static int mmu_set_spte(struct kvm_vcpu *vcpu, struct kvm_memory_slot *slot,
+ 	u64 spte;
+ 
+ 	/* Prefetching always gets a writable pfn.  */
+-	unsigned host_access = fault ? fault->host_access : ACC_ALL;
++	unsigned host_access = fault ? fault->host_access : ACC_HOST_ALL;
+ 	bool prefetch = !fault || fault->prefetch;
+ 	bool write_fault = fault && fault->write;
+ 
+@@ -4634,19 +4635,41 @@ static int kvm_mmu_faultin_pfn_gmem(struct kvm_vcpu *vcpu,
+ static inline unsigned kvm_get_gfn_protections(struct kvm_vcpu *vcpu, gfn_t gfn)
+ {
+ 	struct kvm *kvm = vcpu->kvm;
+-	unsigned int access = ACC_ALL | ACC_READ_MASK;
++	unsigned int access = ACC_HOST_ALL | ACC_READ_MASK;
+ 	unsigned long attrs = kvm_plane_get_memory_attributes(vcpu->plane, gfn);
+ 	if (!attrs)
+ 		return access;
+ 
+ 	WARN_ON_ONCE(!kvm_mem_attributes_valid(kvm, attrs));
+ 
++	/*
++	 * The plane's hypercall page is a hypervisor overlay in the TLFS:
++	 * VTL protections never apply to it, and the lower VTL must always
++	 * be able to execute it.  ModifyVtlProtectionMask already skips it;
++	 * this covers a default protection the VMM applied before the guest
++	 * (re)established the page.
++	 */
++	if ((attrs & KVM_MEMORY_ATTRIBUTE_PROT_SPLIT_EXEC) &&
++	    kvm_hv_is_hypercall_gfn(vcpu, gfn))
++		attrs &= ~KVM_MEMORY_ATTRIBUTE_PROT_SPLIT_EXEC;
++
+ 	if (!kvm_mem_attributes_may_read(attrs))
+ 		access &= ~ACC_READ_MASK;
+ 	if (!kvm_mem_attributes_may_write(attrs))
+ 		access &= ~ACC_WRITE_MASK;
+-	if (!kvm_mem_attributes_may_exec(attrs))
++	if (!kvm_mem_attributes_may_exec_kernel(attrs))
+ 		access &= ~ACC_EXEC_MASK;
++	if (!kvm_mem_attributes_may_exec_user(attrs))
++		access &= ~ACC_USER_EXEC_MASK;
++
++	/*
++	 * L2 runs without MBEC (vmcs02 never inherits it), so its single X
++	 * bit cannot express a split; keep the mode-split protections from
++	 * making L1 memory non-executable for L2 altogether.
++	 */
++	if (is_guest_mode(vcpu) &&
++	    (access & (ACC_EXEC_MASK | ACC_USER_EXEC_MASK)))
++		access |= ACC_EXEC_MASK | ACC_USER_EXEC_MASK;
+ 
+ 	return access;
+ }
+@@ -4674,7 +4697,7 @@ static int kvm_faultin_memory_protections(struct kvm_vcpu *vcpu,
+ 	}
+ 
+ 	access = kvm_get_gfn_protections(vcpu, fault->gfn);
+-	if (access == (ACC_ALL | ACC_READ_MASK))
++	if (access == (ACC_HOST_ALL | ACC_READ_MASK))
+ 		return RET_PF_CONTINUE;
+ 
+ 	trace_kvm_faultin_memory_protections(vcpu, fault, access);
+@@ -5173,7 +5196,7 @@ int kvm_tdp_mmu_map_private_pfn(struct kvm_vcpu *vcpu, gfn_t gfn, kvm_pfn_t pfn)
+ 		.gfn = gfn,
+ 		.slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn),
+ 		.pfn = pfn,
+-		.host_access = ACC_ALL,
++		.host_access = ACC_HOST_ALL,
+ 	};
+ 	struct kvm *kvm = vcpu->kvm;
+ 	int r;
+@@ -8331,21 +8354,24 @@ void kvm_mmu_init_memslot_memory_attributes(struct kvm *kvm,
+ 	}
+ }
+ 
+-/* The bits are flipped but remain in the same position.  */
+-#define KVM_PROT_READ  KVM_MEMORY_ATTRIBUTE_NR
+-#define KVM_PROT_WRITE KVM_MEMORY_ATTRIBUTE_NW
+-#define KVM_PROT_EXEC  KVM_MEMORY_ATTRIBUTE_NX
+-
+ bool kvm_arch_mem_attributes_supported_prot(struct kvm *kvm, unsigned long attrs)
+ {
+-	unsigned long prot = (attrs & KVM_MEMORY_ATTRIBUTE_PROT) ^ KVM_MEMORY_ATTRIBUTE_PROT;
++	bool r = kvm_mem_attributes_may_read(attrs);
++	bool w = kvm_mem_attributes_may_write(attrs);
++	bool xs = kvm_mem_attributes_may_exec_kernel(attrs);
++	bool xu = kvm_mem_attributes_may_exec_user(attrs);
+ 
+         /* Private memory and access permissions are incompatible */
+ 	if (attrs & KVM_MEMORY_ATTRIBUTE_PRIVATE)
+ 		return false;
+ 
+-	/* For now do now support exec-only, even though EPT can handle it.  */
+-	if (prot && !(prot & KVM_PROT_READ))
++	/*
++	 * For now do now support exec-only (in either mode) or write-only,
++	 * even though EPT can handle exec-only.  Judge the granted
++	 * permissions, not the raw bits: NX already implies NX_KERNEL and
++	 * NX_USER, so e.g. NR|NW|NX is a valid "no access".
++	 */
++	if ((w || xs || xu) && !r)
+ 		return false;
+ 
+ 	return true;
+diff --git a/arch/x86/kvm/mmu/mmu_internal.h b/arch/x86/kvm/mmu/mmu_internal.h
+index dc28140de21734c0828378ea9273299a39da145b..c1f0db44cc48b9d34af80f3b6bc00be7b48ac571 100644
+--- a/arch/x86/kvm/mmu/mmu_internal.h
++++ b/arch/x86/kvm/mmu/mmu_internal.h
+@@ -235,6 +235,8 @@ struct kvm_page_fault {
+ 	const bool present;
+ 	const bool rsvd;
+ 	const bool user;
++	/* MBEC: a fetch from a user-mode linear address (EPT XU applies). */
++	const bool mbec_user;
+ 
+ 	/* Derived from mmu and global state.  */
+ 	const bool is_tdp;
+@@ -304,8 +306,14 @@ int kvm_tdp_page_fault(struct kvm_vcpu *vcpu, struct kvm_page_fault *fault);
+ static inline bool __permission_fault(struct kvm_mmu *mmu, unsigned access,
+ 				      struct kvm_page_fault *fault)
+ {
++	/*
++	 * With MBEC a fetch is checked against XS (ACC_EXEC_MASK) or XU
++	 * (ACC_USER_EXEC_MASK) according to the U/S of the guest translation,
++	 * as reported by the vendor code in PFERR_MBEC_USER_MASK.
++	 */
+ 	if (fault->exec)
+-		return !(access & ACC_EXEC_MASK);
++		return !(access & (fault->mbec_user ? ACC_USER_EXEC_MASK :
++						      ACC_EXEC_MASK));
+ 	if (fault->write)
+ 		return !(access & ACC_WRITE_MASK);
+ 	return !(access & ACC_READ_MASK);
+@@ -368,6 +376,8 @@ static inline int kvm_mmu_do_page_fault(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
+ 		.present = err & PFERR_PRESENT_MASK,
+ 		.rsvd = err & PFERR_RSVD_MASK,
+ 		.user = err & PFERR_USER_MASK,
++		.mbec_user = (err & (PFERR_FETCH_MASK | PFERR_MBEC_USER_MASK)) ==
++			     (PFERR_FETCH_MASK | PFERR_MBEC_USER_MASK),
+ 		.prefetch = prefetch,
+ 		.is_tdp = likely(vcpu->arch.mmu->page_fault == kvm_tdp_page_fault),
+ 		.nx_huge_page_workaround_enabled =
+@@ -379,7 +389,7 @@ static inline int kvm_mmu_do_page_fault(struct kvm_vcpu *vcpu, gpa_t cr2_or_gpa,
+ 		.is_private = err & PFERR_PRIVATE_ACCESS,
+ 
+ 		.pfn = KVM_PFN_ERR_FAULT,
+-		.host_access = ACC_ALL,
++		.host_access = ACC_HOST_ALL,
+ 	};
+ 	int r;
+ 
+diff --git a/arch/x86/kvm/mmu/spte.c b/arch/x86/kvm/mmu/spte.c
+index 0acf774f3e9b589acce7601f7eaa2e3421016153..972b24a5b4e926e21c26bac63f2f0d461b6f2cc5 100644
+--- a/arch/x86/kvm/mmu/spte.c
++++ b/arch/x86/kvm/mmu/spte.c
+@@ -30,6 +30,9 @@ u64 __read_mostly shadow_host_writable_mask;
+ u64 __read_mostly shadow_mmu_writable_mask;
+ u64 __read_mostly shadow_nx_mask;
+ u64 __read_mostly shadow_x_mask; /* mutual exclusive with nx_mask */
++u64 __read_mostly shadow_xu_mask;
++/* Read by kvm_arch_has_split_exec_attributes(); kvm.ko-wide like shadow_*. */
++bool __read_mostly kvm_mbec_enabled;
+ u64 __read_mostly shadow_user_mask;
+ u64 __read_mostly shadow_accessed_mask;
+ u64 __read_mostly shadow_dirty_mask;
+@@ -214,6 +217,14 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
+ 	if (host_access & ACC_WRITE_MASK)
+ 		spte |= shadow_host_writable_mask;
+ 
++	/*
++	 * XU (MBEC) needs the guest/role's "executable" before host_access
++	 * removes ACC_EXEC_MASK for a kernel-only execute denial.
++	 */
++	if (shadow_xu_mask && (pte_access & ACC_EXEC_MASK) &&
++	    (host_access & ACC_USER_EXEC_MASK))
++		spte |= shadow_xu_mask;
++
+ 	pte_access &= host_access;
+ 
+ 	/*
+@@ -228,11 +239,19 @@ bool make_spte(struct kvm_vcpu *vcpu, struct kvm_mmu_page *sp,
+ 	 * would tie make_spte() further to vCPU/MMU state, and add complexity
+ 	 * just to optimize a mode that is anything but performance critical.
+ 	 */
+-	if (level > PG_LEVEL_4K && (pte_access & ACC_EXEC_MASK) &&
+-	    is_nx_huge_page_enabled(vcpu->kvm)) {
++	if (level > PG_LEVEL_4K && is_nx_huge_page_enabled(vcpu->kvm)) {
+ 		pte_access &= ~ACC_EXEC_MASK;
++		spte &= ~shadow_xu_mask;
+ 	}
+ 
++	/*
++	 * The caller's pte_access & ACC_EXEC_MASK is "executable" for the
++	 * guest/role; host_access splits it by mode.  With MBEC
++	 * (shadow_xu_mask) shadow_x_mask is XS, gated by host ACC_EXEC_MASK,
++	 * and XU (above) by host ACC_USER_EXEC_MASK.  Without MBEC there is
++	 * one X/NX bit gated by host ACC_EXEC_MASK as before; mode-split
++	 * attributes are not offered then (kvm_arch_has_split_exec_attributes).
++	 */
+ 	if (pte_access & ACC_EXEC_MASK)
+ 		spte |= shadow_x_mask;
+ 	else
+@@ -324,7 +343,8 @@ static u64 make_spte_executable(u64 spte)
+ 
+ static u64 make_spte_nonexecutable(u64 spte)
+ {
+-	return modify_spte_protections(spte, shadow_nx_mask, shadow_x_mask);
++	return modify_spte_protections(spte, shadow_nx_mask,
++				       shadow_x_mask | shadow_xu_mask);
+ }
+ 
+ /*
+@@ -354,9 +374,13 @@ u64 make_small_spte(struct kvm *kvm, u64 huge_spte,
+ 		/*
+ 		 * When splitting to a 4K page where execution is allowed, mark
+ 		 * the page executable as the NX hugepage mitigation no longer
+-		 * applies.
++		 * applies.  Not with MBEC: role.access cannot say which mode(s)
++		 * the gfn's memory attributes allow, and setting XS (or XU)
++		 * here could grant what the attributes deny.  The child stays
++		 * non-executable and the first fetch faults in the right bits.
+ 		 */
+-		if ((role.access & ACC_EXEC_MASK) && is_nx_huge_page_enabled(kvm))
++		if ((role.access & ACC_EXEC_MASK) && is_nx_huge_page_enabled(kvm) &&
++		    !shadow_xu_mask)
+ 			child_spte = make_spte_executable(child_spte);
+ 	}
+ 
+@@ -388,8 +412,10 @@ u64 make_nonleaf_spte(u64 *child_pt, bool ad_disabled)
+ {
+ 	u64 spte = SPTE_MMU_PRESENT_MASK;
+ 
++	/* Non-leaf: XU too, user-mode fetches AND the XU bits of the walk. */
+ 	spte |= __pa(child_pt) | shadow_present_mask | PT_WRITABLE_MASK |
+-		shadow_user_mask | shadow_x_mask | shadow_me_value;
++		shadow_user_mask | shadow_x_mask | shadow_xu_mask |
++		shadow_me_value;
+ 
+ 	if (ad_disabled)
+ 		spte |= SPTE_TDP_AD_DISABLED;
+@@ -489,7 +515,7 @@ void kvm_mmu_set_me_spte_mask(u64 me_value, u64 me_mask)
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_mmu_set_me_spte_mask);
+ 
+-void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only)
++void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only, bool has_mbec)
+ {
+ 	kvm_ad_enabled		= has_ad_bits;
+ 
+@@ -498,6 +524,15 @@ void kvm_mmu_set_ept_masks(bool has_ad_bits, bool has_exec_only)
+ 	shadow_dirty_mask	= VMX_EPT_DIRTY_BIT;
+ 	shadow_nx_mask		= 0ull;
+ 	shadow_x_mask		= VMX_EPT_EXECUTABLE_MASK;
++	/*
++	 * With MBEC, bit 2 becomes XS and bit 10 XU.  Every SPTE KVM builds
++	 * sets XU == XS unless the gfn's memory attributes split them, so
++	 * guests that do not use NX_KERNEL/NX_USER see no difference.
++	 * Access tracking does not save/restore XU, hence the vendor code
++	 * requires A/D bits for MBEC (no access-tracked TDP SPTEs).
++	 */
++	shadow_xu_mask		= has_mbec ? VMX_EPT_USER_EXECUTABLE_MASK : 0ull;
++	WRITE_ONCE(kvm_mbec_enabled, has_mbec);
+ 	/* VMX_EPT_SUPPRESS_VE_BIT is needed for W or X violation. */
+ 	shadow_present_mask	=
+ 		(has_exec_only ? 0ull : VMX_EPT_READABLE_MASK) | VMX_EPT_SUPPRESS_VE_BIT;
+@@ -551,6 +586,8 @@ void kvm_mmu_reset_all_pte_masks(void)
+ 	shadow_dirty_mask	= PT_DIRTY_MASK;
+ 	shadow_nx_mask		= PT64_NX_MASK;
+ 	shadow_x_mask		= 0;
++	shadow_xu_mask		= 0;
++	WRITE_ONCE(kvm_mbec_enabled, false);
+ 	shadow_present_mask	= PT_PRESENT_MASK;
+ 
+ 	shadow_acc_track_mask	= 0;
+diff --git a/arch/x86/kvm/mmu/spte.h b/arch/x86/kvm/mmu/spte.h
+index 511aa0e0e222fb6a13ae3bf0d968084f2f1600ea..00290e9f063d06a86c4cb4f5fc1700797d0890e5 100644
+--- a/arch/x86/kvm/mmu/spte.h
++++ b/arch/x86/kvm/mmu/spte.h
+@@ -94,11 +94,14 @@ static_assert(!(EPT_SPTE_MMU_WRITABLE & SHADOW_ACC_TRACK_SAVED_MASK));
+ #undef SHADOW_ACC_TRACK_SAVED_MASK
+ 
+ /*
+- * Due to limited space in PTEs, the MMIO generation is a 19 bit subset of
++ * Due to limited space in PTEs, the MMIO generation is an 18 bit subset of
+  * the memslots generation and is derived as follows:
+  *
+- * Bits 0-7 of the MMIO generation are propagated to spte bits 3-10
+- * Bits 8-18 of the MMIO generation are propagated to spte bits 52-62
++ * Bits 0-6 of the MMIO generation are propagated to spte bits 3-9
++ * Bits 7-17 of the MMIO generation are propagated to spte bits 52-62
++ *
++ * Bit 10 is left alone: with mode-based execute control it is the EPT XU
++ * ("user-mode execute") permission, i.e. it can make an entry present.
+  *
+  * The KVM_MEMSLOT_GEN_UPDATE_IN_PROGRESS flag is intentionally not included in
+  * the MMIO generation number, as doing so would require stealing a bit from
+@@ -109,7 +112,7 @@ static_assert(!(EPT_SPTE_MMU_WRITABLE & SHADOW_ACC_TRACK_SAVED_MASK));
+  */
+ 
+ #define MMIO_SPTE_GEN_LOW_START		3
+-#define MMIO_SPTE_GEN_LOW_END		10
++#define MMIO_SPTE_GEN_LOW_END		9
+ 
+ #define MMIO_SPTE_GEN_HIGH_START	52
+ #define MMIO_SPTE_GEN_HIGH_END		62
+@@ -131,7 +134,8 @@ static_assert(!(SPTE_MMU_PRESENT_MASK &
+  * and so they're off-limits for generation; additional checks ensure the mask
+  * doesn't overlap legal PA bits), and bit 63 (carved out for future usage).
+  */
+-#define SPTE_MMIO_ALLOWED_MASK (BIT_ULL(63) | GENMASK_ULL(51, 12) | GENMASK_ULL(2, 0))
++#define SPTE_MMIO_ALLOWED_MASK (BIT_ULL(63) | GENMASK_ULL(51, 12) | \
++				BIT_ULL(10) | GENMASK_ULL(2, 0))
+ static_assert(!(SPTE_MMIO_ALLOWED_MASK &
+ 		(SPTE_MMU_PRESENT_MASK | MMIO_SPTE_GEN_LOW_MASK | MMIO_SPTE_GEN_HIGH_MASK)));
+ 
+@@ -139,7 +143,7 @@ static_assert(!(SPTE_MMIO_ALLOWED_MASK &
+ #define MMIO_SPTE_GEN_HIGH_BITS		(MMIO_SPTE_GEN_HIGH_END - MMIO_SPTE_GEN_HIGH_START + 1)
+ 
+ /* remember to adjust the comment above as well if you change these */
+-static_assert(MMIO_SPTE_GEN_LOW_BITS == 8 && MMIO_SPTE_GEN_HIGH_BITS == 11);
++static_assert(MMIO_SPTE_GEN_LOW_BITS == 7 && MMIO_SPTE_GEN_HIGH_BITS == 11);
+ 
+ #define MMIO_SPTE_GEN_LOW_SHIFT		(MMIO_SPTE_GEN_LOW_START - 0)
+ #define MMIO_SPTE_GEN_HIGH_SHIFT	(MMIO_SPTE_GEN_HIGH_START - MMIO_SPTE_GEN_LOW_BITS)
+@@ -175,6 +179,12 @@ extern u64 __read_mostly shadow_host_writable_mask;
+ extern u64 __read_mostly shadow_mmu_writable_mask;
+ extern u64 __read_mostly shadow_nx_mask;
+ extern u64 __read_mostly shadow_x_mask; /* mutual exclusive with nx_mask */
++/*
++ * EPT XU (bit 10) when mode-based execute control is enabled, else 0.
++ * shadow_x_mask is then the supervisor-execute (XS) bit.
++ */
++extern u64 __read_mostly shadow_xu_mask;
++extern bool kvm_mbec_enabled;
+ extern u64 __read_mostly shadow_user_mask;
+ extern u64 __read_mostly shadow_accessed_mask;
+ extern u64 __read_mostly shadow_dirty_mask;
+@@ -215,10 +225,15 @@ extern u64 __read_mostly shadow_nonpresent_or_rsvd_mask;
+  *
+  * Only used by the TDP MMU.
+  */
+-#define FROZEN_SPTE	(SHADOW_NONPRESENT_VALUE | 0x5a0ULL)
++#define FROZEN_SPTE	(SHADOW_NONPRESENT_VALUE | 0x1a0ULL)
+ 
+-/* Frozen SPTEs must not be misconstrued as shadow present PTEs. */
+-static_assert(!(FROZEN_SPTE & SPTE_MMU_PRESENT_MASK));
++/*
++ * Frozen SPTEs must not be misconstrued as shadow present PTEs, nor be
++ * present to the hardware: with MBEC, bit 10 (XU) alone makes an EPT entry
++ * present (user-executable), which 0x5a0 would have mapped to PFN 0.
++ */
++static_assert(!(FROZEN_SPTE & (SPTE_MMU_PRESENT_MASK |
++			       VMX_EPT_RWX_MASK | VMX_EPT_USER_EXECUTABLE_MASK)));
+ 
+ static inline bool is_frozen_spte(u64 spte)
+ {
+@@ -487,8 +502,14 @@ static inline bool is_mmu_writable_spte(u64 spte)
+  */
+ static inline bool is_access_allowed(struct kvm_page_fault *fault, u64 spte)
+ {
++	/*
++	 * Must agree with what the hardware checked, or a denied fetch is
++	 * taken for spurious and the guest faults forever: with MBEC a
++	 * user-mode address fetch needs XU, anything else XS (or !NX).
++	 */
+ 	if (fault->exec)
+-		return is_executable_pte(spte);
++		return fault->mbec_user ? !!(spte & shadow_xu_mask) :
++					  is_executable_pte(spte);
+ 
+ 	if (fault->write)
+ 		return is_writable_pte(spte);
+diff --git a/arch/x86/kvm/vmx/capabilities.h b/arch/x86/kvm/vmx/capabilities.h
+index 31568274d8bb020c0560d6a7580a5e0d13a460fc..b62704de182f274c3c6b003dd8eafcc18e465f80 100644
+--- a/arch/x86/kvm/vmx/capabilities.h
++++ b/arch/x86/kvm/vmx/capabilities.h
+@@ -16,6 +16,7 @@ extern bool __read_mostly enable_unrestricted_guest;
+ extern bool __read_mostly enable_ept_ad_bits;
+ extern bool __read_mostly enable_cet;
+ extern bool __read_mostly enable_pml;
++extern bool __read_mostly enable_mbec;
+ extern int __read_mostly pt_mode;
+ 
+ #define PT_MODE_SYSTEM		0
+@@ -412,4 +413,16 @@ static inline bool cpu_has_notify_vmexit(void)
+ 		SECONDARY_EXEC_NOTIFY_VM_EXITING;
+ }
+ 
++static inline bool cpu_has_vmx_ept_mbec(void)
++{
++	return vmcs_config.cpu_based_2nd_exec_ctrl &
++		SECONDARY_EXEC_MODE_BASED_EPT_EXEC;
++}
++
++/* EPT violation exit qualification bits 7-11 describe the linear access. */
++static inline bool cpu_has_vmx_ept_advanced_exit_info(void)
++{
++	return vmx_capability.ept & VMX_EPT_ADVANCED_VMEXIT_INFO_BIT;
++}
++
+ #endif /* __KVM_X86_VMX_CAPS_H */
+diff --git a/arch/x86/kvm/vmx/common.h b/arch/x86/kvm/vmx/common.h
+index fe480f7cf55e885b3c40b3afeeae5c45e776011f..472743c784788a559be5fabc33bbe69a2d54d5d6 100644
+--- a/arch/x86/kvm/vmx/common.h
++++ b/arch/x86/kvm/vmx/common.h
+@@ -80,6 +80,9 @@ static inline bool vt_is_tdx_private_gpa(struct kvm *kvm, gpa_t gpa)
+ 	return !kvm_is_addr_direct(kvm, gpa);
+ }
+ 
++bool vmx_mbec_fetch_is_user(struct kvm_vcpu *vcpu,
++			    unsigned long exit_qualification);
++
+ static inline int __vmx_handle_ept_violation(struct kvm_vcpu *vcpu, gpa_t gpa,
+ 					     unsigned long exit_qualification)
+ {
+@@ -94,10 +97,20 @@ static inline int __vmx_handle_ept_violation(struct kvm_vcpu *vcpu, gpa_t gpa,
+ 	/* Is it a fetch fault? */
+ 	error_code |= (exit_qualification & EPT_VIOLATION_ACC_INSTR)
+ 		      ? PFERR_FETCH_MASK : 0;
+-	/* ept page table entry is present? */
++	/*
++	 * ept page table entry is present?  With MBEC an entry with only XU
++	 * set is present too; EPT_VIOLATION_PROT_MASK includes PROT_USER_EXEC
++	 * (bit 6), which the CPU reports as 0 when MBEC is off.
++	 */
+ 	error_code |= (exit_qualification & EPT_VIOLATION_PROT_MASK)
+ 		      ? PFERR_PRESENT_MASK : 0;
+ 
++	/* With MBEC: was the fetch checked against XU (user) or XS? */
++	if ((exit_qualification & EPT_VIOLATION_ACC_INSTR) &&
++	    !is_td_vcpu(vcpu) &&
++	    vmx_mbec_fetch_is_user(vcpu, exit_qualification))
++		error_code |= PFERR_MBEC_USER_MASK;
++
+ 	if (exit_qualification & EPT_VIOLATION_GVA_IS_VALID)
+ 		error_code |= (exit_qualification & EPT_VIOLATION_GVA_TRANSLATED) ?
+ 			      PFERR_GUEST_FINAL_MASK : PFERR_GUEST_PAGE_MASK;
+diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+index dc2a92b83bfbec7caba58e004815b268d7c39fde..434403db6e62a473c5d75934533406e0b563040f 100644
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -2446,6 +2446,7 @@ static void prepare_vmcs02_early(struct vcpu_vmx *vmx, struct loaded_vmcs *vmcs0
+ 				  SECONDARY_EXEC_VIRTUAL_INTR_DELIVERY |
+ 				  SECONDARY_EXEC_APIC_REGISTER_VIRT |
+ 				  SECONDARY_EXEC_ENABLE_VMFUNC |
++				  SECONDARY_EXEC_MODE_BASED_EPT_EXEC |
+ 				  SECONDARY_EXEC_DESC);
+ 
+ 		if (nested_cpu_has(vmcs12,
+diff --git a/arch/x86/kvm/vmx/vmx.c b/arch/x86/kvm/vmx/vmx.c
+index bc5b08ebaefbd35f6062ce0b11abd0c7ee104bb0..7391cbdb025b7df95cfc3a8fc821008e14d28681 100644
+--- a/arch/x86/kvm/vmx/vmx.c
++++ b/arch/x86/kvm/vmx/vmx.c
+@@ -134,6 +134,16 @@ module_param(nested, bool, 0444);
+ bool __read_mostly enable_pml = 1;
+ module_param_named(pml, enable_pml, bool, 0444);
+ 
++/*
++ * Mode-based execute control for EPT (separate supervisor/user execute
++ * bits).  Needed to enforce Hyper-V VSM protections that allow user-mode
++ * but deny kernel-mode execution (HVCI).  mbec=0 turns it off: KVM then
++ * does not offer KVM_MEMORY_ATTRIBUTE_NX_KERNEL/NX_USER and the VMM
++ * falls back to a single execute bit.
++ */
++bool __read_mostly enable_mbec = 1;
++module_param_named(mbec, enable_mbec, bool, 0444);
++
+ static bool __read_mostly error_on_inconsistent_vmcs_config = true;
+ module_param(error_on_inconsistent_vmcs_config, bool, 0444);
+ 
+@@ -2778,6 +2788,7 @@ static int setup_vmcs_config(struct vmcs_config *vmcs_conf,
+ 
+ 		vmx_cap->ept = 0;
+ 		_cpu_based_2nd_exec_control &= ~SECONDARY_EXEC_EPT_VIOLATION_VE;
++		_cpu_based_2nd_exec_control &= ~SECONDARY_EXEC_MODE_BASED_EPT_EXEC;
+ 	}
+ 	if (!(_cpu_based_2nd_exec_control & SECONDARY_EXEC_ENABLE_VPID) &&
+ 	    vmx_cap->vpid) {
+@@ -4775,6 +4786,14 @@ static u32 vmx_secondary_exec_control(struct vcpu_vmx *vmx)
+ 		exec_control &= ~SECONDARY_EXEC_EPT_VIOLATION_VE;
+ 		enable_unrestricted_guest = 0;
+ 	}
++	/*
++	 * MBEC is on for every vCPU of every VM when enabled: the MMU builds
++	 * XU == XS unless memory attributes split them, so only VMs that use
++	 * NX_KERNEL/NX_USER behave differently.  vmcs02 strips it again
++	 * (prepare_vmcs02_early), L1 is never offered MBEC.
++	 */
++	if (!enable_mbec)
++		exec_control &= ~SECONDARY_EXEC_MODE_BASED_EPT_EXEC;
+ 	if (!enable_unrestricted_guest)
+ 		exec_control &= ~SECONDARY_EXEC_UNRESTRICTED_GUEST;
+ 	if (kvm_pause_in_guest(vmx->vcpu.kvm))
+@@ -7934,6 +7953,29 @@ static inline bool vmx_ignore_guest_pat(struct kvm *kvm)
+ 	       kvm_check_has_quirk(kvm, KVM_X86_QUIRK_IGNORE_GUEST_PAT);
+ }
+ 
++/*
++ * For an EPT violation on an instruction fetch, did the XU bit (user-mode
++ * linear address) rather than XS decide it?  Only with MBEC active, i.e.
++ * not for L2 (vmcs02 runs without MBEC).  The answer only steers KVM's
++ * "allowed / spurious / permission fault" decision; SPTE permissions come
++ * from the memory attributes alone, so a wrong answer can stall the vCPU
++ * on a re-faulting fetch but never grants an execute permission.
++ */
++bool vmx_mbec_fetch_is_user(struct kvm_vcpu *vcpu,
++			    unsigned long exit_qualification)
++{
++	const unsigned long user = EPT_VIOLATION_GVA_IS_VALID |
++				   EPT_VIOLATION_GVA_TRANSLATED |
++				   EPT_VIOLATION_GVA_USER;
++
++	if (!enable_mbec || is_guest_mode(vcpu))
++		return false;
++	if (cpu_has_vmx_ept_advanced_exit_info())
++		return (exit_qualification & user) == user;
++	/* Differs only for a CPL0 fetch from a user page with SMEP off. */
++	return vmx_get_cpl(vcpu) == 3;
++}
++
+ u8 vmx_get_mt_mask(struct kvm_vcpu *vcpu, gfn_t gfn, bool is_mmio)
+ {
+ 	/*
+@@ -8760,6 +8802,18 @@ __init int vmx_hardware_setup(void)
+ 	if (!cpu_has_vmx_ept_ad_bits() || !enable_ept)
+ 		enable_ept_ad_bits = 0;
+ 
++	/*
++	 * MBEC needs A/D bits: access-tracked SPTEs (A/D off) save and
++	 * restore only R/X, an XU bit left behind would keep the page
++	 * user-executable while KVM considers it unreferenced.
++	 */
++	if (!cpu_has_vmx_ept_mbec() || !enable_ept || !enable_ept_ad_bits)
++		enable_mbec = 0;
++	pr_info("EPT mode-based execute control %s%s\n",
++		enable_mbec ? "enabled" : "disabled",
++		enable_mbec && !cpu_has_vmx_ept_advanced_exit_info() ?
++		" (no advanced EPT exit info: fetch mode taken from CPL)" : "");
++
+ 	if (!cpu_has_vmx_unrestricted_guest() || !enable_ept)
+ 		enable_unrestricted_guest = 0;
+ 
+@@ -8821,7 +8875,8 @@ __init int vmx_hardware_setup(void)
+ 
+ 	if (enable_ept)
+ 		kvm_mmu_set_ept_masks(enable_ept_ad_bits,
+-				      cpu_has_vmx_ept_execute_only());
++				      cpu_has_vmx_ept_execute_only(),
++				      enable_mbec);
+ 	else
+ 		vt_x86_ops.get_mt_mask = NULL;
+ 
+diff --git a/arch/x86/kvm/vmx/vmx.h b/arch/x86/kvm/vmx/vmx.h
+index db84e8001da586b96da97a91893742ea83d54408..0a4e263c40950c7e386916d3acbcc72af9233d56 100644
+--- a/arch/x86/kvm/vmx/vmx.h
++++ b/arch/x86/kvm/vmx/vmx.h
+@@ -567,6 +567,7 @@ static inline u8 vmx_get_rvi(void)
+ 	 SECONDARY_EXEC_ENABLE_VMFUNC |					\
+ 	 SECONDARY_EXEC_BUS_LOCK_DETECTION |				\
+ 	 SECONDARY_EXEC_NOTIFY_VM_EXITING |				\
++	 SECONDARY_EXEC_MODE_BASED_EPT_EXEC |				\
+ 	 SECONDARY_EXEC_ENCLS_EXITING |					\
+ 	 SECONDARY_EXEC_EPT_VIOLATION_VE)
+ 
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 1a1147fd431bd5a2f8aaa8d11ccca153709c0622..c3f5b1c95d2854352551db694ffbc7f2c63ec1e8 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -5112,6 +5112,9 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 		break;
+ 	case KVM_CAP_HYPERV_VTL_PROT:
+ 		r = KVM_HYPERV_VTL_PROT_VALID_FLAGS;
++		if (!(kvm_supported_mem_attributes(kvm) &
++		      KVM_MEMORY_ATTRIBUTE_NX_KERNEL))
++			r &= ~KVM_HYPERV_VTL_PROT_SPLIT_EXEC;
+ 		break;
+ 	case KVM_CAP_HYPERV_VTL_SWITCH:
+ 		/* Was 1 (= ENABLE) before the flags existed. */
+@@ -8337,7 +8340,7 @@ static int kvm_fetch_guest_virt(struct x86_emulate_ctxt *ctxt,
+ 	if (WARN_ON(offset + bytes > PAGE_SIZE))
+ 		bytes = (unsigned)PAGE_SIZE - offset;
+ 	ret = kvm_vcpu_fetch_guest_page(vcpu, gpa >> PAGE_SHIFT, val,
+-					offset, bytes);
++					offset, bytes, access & PFERR_USER_MASK);
+ 	if (unlikely(ret < 0))
+ 		return X86EMUL_IO_NEEDED;
+ 
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index 582f31f139ae568cb98bbc6bd9990b77ed47d886..2f17abd02ad07aa3370da3c7112482b9a236c2e7 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -882,6 +882,13 @@ static inline int kvm_arch_vcpu_memslots_id(struct kvm_vcpu *vcpu)
+ 
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ bool kvm_arch_mem_attributes_supported_prot(struct kvm *kvm, unsigned long attrs);
++/*
++ * True if the arch can enforce KVM_MEMORY_ATTRIBUTE_NX_KERNEL/NX_USER
++ * separately (x86: EPT with mode-based execute control).
++ */
++#ifndef kvm_arch_has_split_exec_attributes
++#define kvm_arch_has_split_exec_attributes(kvm) false
++#endif
+ #else
+ static inline bool kvm_arch_has_private_mem(struct kvm *kvm)
+ {
+@@ -1679,7 +1686,7 @@ static inline void kvm_vcpu_map_mark_dirty(struct kvm_vcpu *vcpu,
+ unsigned long kvm_vcpu_gfn_to_hva(struct kvm_vcpu *vcpu, gfn_t gfn);
+ unsigned long kvm_vcpu_gfn_to_hva_prot(struct kvm_vcpu *vcpu, gfn_t gfn, bool *writable);
+ int kvm_vcpu_fetch_guest_page(struct kvm_vcpu *vcpu, gfn_t gfn, void *data,
+-			      int offset, int len);
++			      int offset, int len, bool user);
+ int kvm_vcpu_read_guest_page(struct kvm_vcpu *vcpu, gfn_t gfn, void *data, int offset,
+ 			     int len);
+ int kvm_vcpu_read_guest_atomic(struct kvm_vcpu *vcpu, gpa_t gpa, void *data,
+@@ -2843,9 +2850,26 @@ static inline bool kvm_mem_attributes_may_exec(u64 attrs)
+ 	return !(attrs & KVM_MEMORY_ATTRIBUTE_NX);
+ }
+ 
++/* Supervisor-mode fetches (EPT XS). */
++static inline bool kvm_mem_attributes_may_exec_kernel(u64 attrs)
++{
++	return !(attrs & (KVM_MEMORY_ATTRIBUTE_NX | KVM_MEMORY_ATTRIBUTE_NX_KERNEL));
++}
++
++/* User-mode fetches (EPT XU). */
++static inline bool kvm_mem_attributes_may_exec_user(u64 attrs)
++{
++	return !(attrs & (KVM_MEMORY_ATTRIBUTE_NX | KVM_MEMORY_ATTRIBUTE_NX_USER));
++}
++
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+-#define KVM_MEMORY_ATTRIBUTE_PROT \
++#define KVM_MEMORY_ATTRIBUTE_PROT_BASE \
+ 	(KVM_MEMORY_ATTRIBUTE_NR | KVM_MEMORY_ATTRIBUTE_NW | KVM_MEMORY_ATTRIBUTE_NX)
++#define KVM_MEMORY_ATTRIBUTE_PROT_SPLIT_EXEC \
++	(KVM_MEMORY_ATTRIBUTE_NX_KERNEL | KVM_MEMORY_ATTRIBUTE_NX_USER)
++/* Every protection bit; which of them a VM accepts is kvm_supported_mem_attributes(). */
++#define KVM_MEMORY_ATTRIBUTE_PROT \
++	(KVM_MEMORY_ATTRIBUTE_PROT_BASE | KVM_MEMORY_ATTRIBUTE_PROT_SPLIT_EXEC)
+ 
+ #define KVM_MEMORY_ATTRIBUTE_NEEDS_SYNC_MASK KVM_MEMORY_ATTRIBUTE_PROT
+ 
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 7d16d190d0a308fd5b911287d780a78ce0464410..b980331541ee0c46946c05728f37fe093c7aa275 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1126,9 +1126,17 @@ struct kvm_enable_cap {
+ #define KVM_HYPERV_VTL_PROT_SKIP_PLANE_OVERLAYS	(1ULL << 1)
+ /* Skip the SRCU grace period after tightening in the hypercall path. */
+ #define KVM_HYPERV_VTL_PROT_RELAXED_SYNC	(1ULL << 2)
++/*
++ * Map HV_MAP_GPA_KERNEL_EXECUTABLE / HV_MAP_GPA_USER_EXECUTABLE separately
++ * (KVM_MEMORY_ATTRIBUTE_NX_KERNEL / NX_USER) instead of collapsing them to
++ * one execute bit.  Offered by CHECK_EXTENSION only when the split execute
++ * attributes are supported (MBEC).
++ */
++#define KVM_HYPERV_VTL_PROT_SPLIT_EXEC		(1ULL << 3)
+ #define KVM_HYPERV_VTL_PROT_VALID_FLAGS	(KVM_HYPERV_VTL_PROT_INKERNEL | \
+ 					 KVM_HYPERV_VTL_PROT_SKIP_PLANE_OVERLAYS | \
+-					 KVM_HYPERV_VTL_PROT_RELAXED_SYNC)
++					 KVM_HYPERV_VTL_PROT_RELAXED_SYNC | \
++					 KVM_HYPERV_VTL_PROT_SPLIT_EXEC)
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;
+@@ -1809,6 +1817,16 @@ struct kvm_memory_attributes {
+ #define KVM_MEMORY_ATTRIBUTE_NW		       (1ULL << 1)
+ #define KVM_MEMORY_ATTRIBUTE_NX		       (1ULL << 2)
+ #define KVM_MEMORY_ATTRIBUTE_PRIVATE           (1ULL << 3)
++/*
++ * Mode-split execute protection (x86: needs EPT with mode-based execute
++ * control, reported in KVM_CAP_MEMORY_ATTRIBUTES only when available).
++ * NX denies execution in both modes; NX_KERNEL denies only supervisor-mode
++ * fetches (EPT XS, bit 2), NX_USER only user-mode fetches (EPT XU, bit 10).
++ * "Supervisor"/"user" follow the hardware rule: the U/S bits of the guest
++ * translation, not the CPL.
++ */
++#define KVM_MEMORY_ATTRIBUTE_NX_KERNEL         (1ULL << 4)
++#define KVM_MEMORY_ATTRIBUTE_NX_USER           (1ULL << 5)
+ 
+ #define KVM_CREATE_GUEST_MEMFD	_IOWR(KVMIO,  0xd4, struct kvm_create_guest_memfd)
+ #define GUEST_MEMFD_FLAG_MMAP		(1ULL << 0)
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index f2c7e3d7d37544d7bac8d66c83b9f660b8f68aec..3a26d07477b68ce1adf8e7e13e6448ab80d789a6 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -2777,8 +2777,11 @@ u64 kvm_supported_mem_attributes(struct kvm *kvm)
+ {
+ 	u64 supported_attrs = 0;
+ 
+-	if (kvm_arch_has_memory_protection_attributes(kvm))
+-		supported_attrs |= KVM_MEMORY_ATTRIBUTE_PROT;
++	if (kvm_arch_has_memory_protection_attributes(kvm)) {
++		supported_attrs |= KVM_MEMORY_ATTRIBUTE_PROT_BASE;
++		if (kvm_arch_has_split_exec_attributes(kvm))
++			supported_attrs |= KVM_MEMORY_ATTRIBUTE_PROT_SPLIT_EXEC;
++	}
+ 
+ 	if (kvm_arch_has_private_mem(kvm))
+ 		supported_attrs |= KVM_MEMORY_ATTRIBUTE_PRIVATE;
+@@ -3971,13 +3974,21 @@ int kvm_vcpu_read_guest_page(struct kvm_vcpu *vcpu, gfn_t gfn, void *data,
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_vcpu_read_guest_page);
+ 
++/*
++ * Instruction fetch on behalf of the emulator.  @user selects which of the
++ * mode-split execute protections applies (the caller passes CPL == 3; MBEC
++ * hardware uses the U/S bits of the translation, which only differs for a
++ * CPL0 fetch from a user page with SMEP off).
++ */
+ int kvm_vcpu_fetch_guest_page(struct kvm_vcpu *vcpu, gfn_t gfn, void *data,
+-			      int offset, int len)
++			      int offset, int len, bool user)
+ {
+ 	struct kvm_memory_slot *slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
+ 
+ 	return __kvm_read_guest_page(vcpu->plane, slot, gfn, data, offset,
+-				     len, KVM_MEMORY_ATTRIBUTE_NX);
++				     len, KVM_MEMORY_ATTRIBUTE_NX |
++				     (user ? KVM_MEMORY_ATTRIBUTE_NX_USER :
++					     KVM_MEMORY_ATTRIBUTE_NX_KERNEL));
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_vcpu_fetch_guest_page);
+ 

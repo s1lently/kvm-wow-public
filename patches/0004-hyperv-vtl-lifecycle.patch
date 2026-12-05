@@ -1,0 +1,2291 @@
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index e4e4f889b0cfbc32f098cbb5d19228b50b3e31ca..0a8df8a82306150c33bd58754087992b8d6af606 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -788,6 +788,13 @@ struct kvm_vcpu_hv {
+ 	 */
+ 	bool hcall_resume_pending;
+ 
++	/*
++	 * Bounce buffer for the KVM_HYPERV_VTL_SWITCH_XSTATE carry into
++	 * this plane (uABI xsave layout), allocated on first use.
++	 */
++	void *vtl_xsave_buf;
++	unsigned int vtl_xsave_size;
++
+ 	bool suspended;
+ 	int waiting_on;
+ 
+@@ -1282,6 +1289,8 @@ enum hv_tsc_page_status {
+ struct kvm_hv {
+ 	struct mutex hv_lock;
+ 	bool hv_inkernel_vtl_switch;
++	/* KVM_HYPERV_VTL_SWITCH_XSTATE: carry full user xstate. */
++	bool hv_vtl_switch_xstate;
+ 	/*
+ 	 * In-kernel VTL switches performed by this VM, counted against the
+ 	 * hv_vtl_switch_limit debug knob; saturates instead of wrapping.
+@@ -1295,6 +1304,19 @@ struct kvm_hv {
+ 	u64 hv_guest_os_id[KVM_MAX_PLANES];
+ 	u64 hv_hypercall[KVM_MAX_PLANES];
+ 	bool hv_forward_hcalls;
++	/*
++	 * In-kernel HvCallModifyVtlProtectionMask (KVM_CAP_HYPERV_VTL_PROT).
++	 * vtl_prot_lock serializes the hypercall against the VMM's
++	 * enable/reset ioctl; it nests outside slots_lock and is never
++	 * taken with kvm->srcu held.  vtl_prot_enabled mirrors bit
++	 * EnableVtlProtection of each VTL's VsmPartitionConfig; until the
++	 * caller's bit is set, protections are deferred into
++	 * vtl_prot_pending[target plane] (gfn -> xa_mk_value(attrs)).
++	 */
++	u32 vtl_prot_flags;
++	u32 vtl_prot_enabled;
++	struct mutex vtl_prot_lock;
++	struct xarray vtl_prot_pending[KVM_MAX_PLANES];
+ 	/*
+ 	 * HV_X64_MSR_REFERENCE_TSC is private to each VTL, the reference time
+ 	 * it exposes is not: every enabled page gets the same contents.
+@@ -1869,6 +1891,16 @@ struct kvm_vcpu_stat {
+ 	u64 preemption_other;
+ 	u64 guest_mode;
+ 	u64 notify_window_exits;
++	/*
++	 * Hyper-V VSM, counted on the plane-0 vCPU of the VP so the VM-wide
++	 * debugfs sums see them: VTL switches done in the kernel (VtlCall,
++	 * VtlReturn, higher-VTL interrupt entry) and VtlCall/VtlReturn
++	 * hypercalls forwarded to userspace while in-kernel switching is on.
++	 */
++	u64 hv_vtl_call_inkernel;
++	u64 hv_vtl_return_inkernel;
++	u64 hv_vtl_intr_inkernel;
++	u64 hv_vtl_switch_fwd;
+ };
+ 
+ struct x86_instruction_info;
+diff --git a/arch/x86/kvm/hyperv.c b/arch/x86/kvm/hyperv.c
+index b10d145c244baa723b2cc491550a5e8400793d19..56ef4fd932bc9e7ab464a23835897caedac71dd5 100644
+--- a/arch/x86/kvm/hyperv.c
++++ b/arch/x86/kvm/hyperv.c
+@@ -662,13 +662,29 @@ static int stimer_start(struct kvm_vcpu_hv_stimer *stimer)
+ 
+ 	if (stimer->config.periodic) {
+ 		if (stimer->exp_time) {
+-			if (time_now >= stimer->exp_time) {
++			if ((s64)(time_now - stimer->exp_time) >= 0) {
+ 				u64 remainder;
+ 
+ 				div64_u64_rem(time_now - stimer->exp_time,
+ 					      stimer->count, &remainder);
+ 				stimer->exp_time =
+ 					time_now + (stimer->count - remainder);
++			} else if (stimer->exp_time - time_now >
++				   stimer->count) {
++				/*
++				 * The reference time stepped backwards (or
++				 * exp_time was computed from a bogus sample):
++				 * a periodic timer is never due more than one
++				 * period ahead.  Without this the unsigned
++				 * compare above never fires again and the
++				 * hrtimer below is armed in the past forever.
++				 */
++				pr_warn_ratelimited("kvm: hv stimer vcpu %d plane %d timer %d: ref time behind exp_time (now %llu exp %llu count %llu), re-arming\n",
++					hv_stimer_to_vcpu(stimer)->vcpu_id,
++					hv_stimer_to_vcpu(stimer)->plane_level,
++					stimer->index, time_now,
++					stimer->exp_time, stimer->count);
++				stimer->exp_time = time_now + stimer->count;
+ 			}
+ 		} else
+ 			stimer->exp_time = time_now + stimer->count;
+@@ -949,7 +965,7 @@ void kvm_hv_process_stimers(struct kvm_vcpu *vcpu)
+ 				if (exp_time) {
+ 					time_now =
+ 						get_time_ref_counter(vcpu->kvm);
+-					if (time_now >= exp_time)
++					if ((s64)(time_now - exp_time) >= 0)
+ 						stimer_expiration(stimer);
+ 				}
+ 
+@@ -974,10 +990,27 @@ void kvm_hv_vcpu_uninit(struct kvm_vcpu *vcpu)
+ 	for (i = 0; i < ARRAY_SIZE(hv_vcpu->stimer); i++)
+ 		stimer_cleanup(&hv_vcpu->stimer[i]);
+ 
++	kvfree(hv_vcpu->vtl_xsave_buf);
+ 	kfree(hv_vcpu);
+ 	vcpu->arch.hyperv = NULL;
+ }
+ 
++/* Forget the VTL bookkeeping of a plane the VMM is resetting. */
++void kvm_hv_vcpu_plane_reset(struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++
++	if (!hv_vcpu)
++		return;
++
++	hv_vcpu->hcall_resume_pending = false;
++	hv_vcpu->hcall_exit_rip = 0;
++	hv_vcpu->vtl_entry_rax = 0;
++	hv_vcpu->vtl_entry_rcx = 0;
++	hv_vcpu->vtl_entry_regs_valid = false;
++	hv_vcpu->reg_intercept.pending = false;
++}
++
+ bool kvm_hv_assist_page_enabled(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
+@@ -1825,6 +1858,7 @@ static int kvm_hv_set_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data, bool host)
+ 	case HV_X64_MSR_VP_ASSIST_PAGE: {
+ 		u64 gfn;
+ 		unsigned long addr;
++		int fidx, r;
+ 
+ 		if (!(data & HV_X64_MSR_VP_ASSIST_PAGE_ENABLE)) {
+ 			hv_vcpu->hv_vapic = data;
+@@ -1834,16 +1868,17 @@ static int kvm_hv_set_msr(struct kvm_vcpu *vcpu, u32 msr, u64 data, bool host)
+ 			break;
+ 		}
+ 		gfn = data >> HV_X64_MSR_VP_ASSIST_PAGE_ADDRESS_SHIFT;
+-		addr = kvm_vcpu_gfn_to_hva(vcpu, gfn);
+-		if (kvm_is_error_hva(addr))
+-			return 1;
+-
+ 		/*
+ 		 * Clear apic_assist portion of struct hv_vp_assist_page
+ 		 * only, there can be valuable data in the rest which needs
+-		 * to be preserved e.g. on migration.
++		 * to be preserved e.g. on migration.  The attribute check
++		 * in kvm_vcpu_gfn_to_hva() gates the put_user().
+ 		 */
+-		if (put_user(0, (u32 __user *)addr))
++		fidx = kvm_attr_fence_enter(vcpu->kvm);
++		addr = kvm_vcpu_gfn_to_hva(vcpu, gfn);
++		r = kvm_is_error_hva(addr) || put_user(0, (u32 __user *)addr);
++		kvm_attr_fence_exit(vcpu->kvm, fidx);
++		if (r)
+ 			return 1;
+ 		hv_vcpu->hv_vapic = data;
+ 		kvm_vcpu_mark_page_dirty(vcpu, gfn);
+@@ -3120,10 +3155,10 @@ static u64 hv_vtl_assist_page_gpa(struct kvm_vcpu *vcpu)
+  * FPU) follows the switch, the entered VTL's assist page gets the entry
+  * reason and the caller's RAX/RCX, and a non-fast VTL return restores
+  * the lower VTL's RAX/RCX from the returning VTL's control area.  The
+- * suspending plane stays suspended mid-hypercall, with
+- * hcall_resume_pending set: its pending completion delivers the
+- * instruction skip and the resume RAX when a later switch re-enters
+- * the plane.
++ * suspending plane's vmcall is retired before it is suspended (no
++ * completion stays armed), and the switch that re-enters it later writes
++ * its resume RAX directly - the same parked state the userspace path
++ * leaves, so either side may perform any transition.
+  *
+  * Returns -ENOENT when the transition cannot be handled here (no twin
+  * plane); the caller forwards the hypercall to userspace unchanged.
+@@ -3168,6 +3203,22 @@ bool kvm_hv_vtl_entry_blocked(struct kvm_vcpu *target)
+ 	return false;
+ }
+ 
++static void kvm_hv_vtl_switch_count(struct kvm_vcpu *vcpu, u32 from, u32 to,
++				    u32 reason, u64 rax)
++{
++	struct kvm_vcpu *plane0 = vcpu->common->vcpus[0];
++
++	if (plane0) {
++		if (reason == KVM_HV_VTL_SWITCH_CALL)
++			++plane0->stat.hv_vtl_call_inkernel;
++		else if (reason == KVM_HV_VTL_SWITCH_RETURN)
++			++plane0->stat.hv_vtl_return_inkernel;
++		else
++			++plane0->stat.hv_vtl_intr_inkernel;
++	}
++	trace_kvm_hv_vtl_switch(vcpu->vcpu_id, from, to, reason, rax);
++}
++
+ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 				struct kvm_vcpu *target)
+ {
+@@ -3187,6 +3238,22 @@ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 	if (kvm_hv_vtl_entry_blocked(target))
+ 		return false;
+ 
++	/*
++	 * No forced entry into a VTL without a VP assist page (reference
++	 * host rule; the VMM's hv_vsm_vtl_interrupt_entry() refuses the
++	 * same).  The higher VTL enables its assist page only once it has
++	 * brought this VP up, and without one it cannot see the INTERRUPT
++	 * entry reason: it takes the entry for the return of its last
++	 * VtlReturn and redoes whatever it was doing.  After a register
++	 * intercept that is "set VTL0's pending event, VtlReturn" again
++	 * and again, with VTL0 never running (s3-1/s3-2).  The event stays
++	 * latched in the target for its next cooperative entry; the
++	 * caller consumes the single-shot markers.
++	 */
++	assist = hv_vtl_assist_page_gpa(target);
++	if (!assist)
++		return false;
++
+ 	/*
+ 	 * Write the entered plane's control area through the entered
+ 	 * plane's vCPU: the write must pass that plane's own memory
+@@ -3195,17 +3262,14 @@ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 	 * failure leave both planes untouched; the event stays pending in
+ 	 * the target and the entry is retried.
+ 	 */
+-	assist = hv_vtl_assist_page_gpa(target);
+-	if (assist) {
+-		ctl = (struct hv_vtl_control) {
+-			.vtl_entry_reason = HV_VTL_ENTRY_REASON_INTERRUPT,
+-			.vtl_ret_x64rax = rax,
+-			.vtl_ret_x64rcx = rcx,
+-		};
+-		if (kvm_vcpu_write_guest(target, assist + HV_VTL_CONTROL_OFFSET,
+-					 &ctl, sizeof(ctl)))
+-			return false;
+-	}
++	ctl = (struct hv_vtl_control) {
++		.vtl_entry_reason = HV_VTL_ENTRY_REASON_INTERRUPT,
++		.vtl_ret_x64rax = rax,
++		.vtl_ret_x64rcx = rcx,
++	};
++	if (kvm_vcpu_write_guest(target, assist + HV_VTL_CONTROL_OFFSET,
++				 &ctl, sizeof(ctl)))
++		return false;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(shared_gprs); i++)
+ 		kvm_register_write_raw(target, shared_gprs[i],
+@@ -3237,12 +3301,27 @@ bool kvm_hv_vtl_interrupt_entry(struct kvm_vcpu *vcpu,
+ 	vcpu->plane_kernel_stopped = true;
+ 	kvm_vcpu_set_plane_stopped(vcpu);
+ 	kvm_vcpu_set_plane_runnable(target);
++	kvm_hv_vtl_switch_count(vcpu, vcpu->plane_level, target->plane_level,
++				KVM_HV_VTL_SWITCH_INTR, rax);
+ 	return true;
+ }
+ 
+ static int hv_vtl_switch_limit = -1;
+ module_param(hv_vtl_switch_limit, int, 0644);
+ 
++/*
++ * Returns 1 when the planes were switched (the caller resumes the run
++ * loop, which selects the entered plane), 0 when retiring the vmcall
++ * prepared an exit to userspace (nothing switched), and -ENOENT when the
++ * transition must be forwarded to userspace unchanged (nothing moved).
++ *
++ * The vmcall is retired here, before the switch, exactly as on the
++ * forwarded path and on the reference hypervisor: a suspended plane
++ * never carries an armed hypercall completion and its RIP is already
++ * past the vmcall, whoever (kernel or VMM) suspended it.  Whoever enters
++ * it next only has to set its registers.  That removes the replayed-
++ * vmcall hazard of mixing in-kernel and userspace switches.
++ */
+ static int kvm_hv_vtl_switch(struct kvm_vcpu *vcpu, bool is_return)
+ {
+ 	static const int shared_gprs[] = {
+@@ -3273,11 +3352,9 @@ static int kvm_hv_vtl_switch(struct kvm_vcpu *vcpu, bool is_return)
+ 		return -ENOENT;
+ 
+ 	/*
+-	 * The resume protocol below delivers the result through the
+-	 * target's armed hypercall completion.  A target parked on any
+-	 * other completion (MMIO, PIO) owns the shared run union; writing
+-	 * hcall.result over it would feed the pending completion garbage
+-	 * and lose the resume value.  Forward such a switch to userspace.
++	 * A target parked on a userspace completion (MMIO, PIO, or a
++	 * hypercall exit the VMM has not completed yet) must be resumed
++	 * by that completion; forward the switch.
+ 	 */
+ 	if (target->arch.complete_userspace_io &&
+ 	    target->arch.complete_userspace_io != kvm_hv_hypercall_complete_userspace)
+@@ -3294,6 +3371,14 @@ static int kvm_hv_vtl_switch(struct kvm_vcpu *vcpu, bool is_return)
+ 	if (!is_return && target->arch.last_vmentry_cpu == -1)
+ 		return -ENOENT;
+ 
++	/*
++	 * Host single-stepping: retiring the vmcall would report
++	 * KVM_EXIT_DEBUG from the plane being suspended.  The forwarded
++	 * path handles that case (it re-prepares the hypercall exit).
++	 */
++	if (vcpu->guest_debug & KVM_GUESTDBG_SINGLESTEP)
++		return -ENOENT;
++
+ 	/*
+ 	 * Debug budget on in-kernel switches, counted per VM and only for
+ 	 * switches that pass the eligibility checks above (a forwarded
+@@ -3332,7 +3417,7 @@ static int kvm_hv_vtl_switch(struct kvm_vcpu *vcpu, bool is_return)
+ 		 * attributes and memslot view, and the higher VTL normally
+ 		 * protects its assist page against the caller's plane.
+ 		 * Fail before any state moves (mirroring the read above);
+-		 * userspace then owns the switch.
++		 * userspace then owns the switch (and rewrites the area).
+ 		 */
+ 		assist = hv_vtl_assist_page_gpa(target);
+ 		if (assist) {
+@@ -3348,6 +3433,17 @@ static int kvm_hv_vtl_switch(struct kvm_vcpu *vcpu, bool is_return)
+ 		}
+ 	}
+ 
++	/*
++	 * Point of no return: retire the vmcall on the suspending plane.
++	 * With the singlestep case excluded above this only fails on an
++	 * instruction-length emulation failure, which has prepared its own
++	 * exit; nothing has been switched yet (the VtlCall control-area
++	 * write is rewritten by whoever performs the entry instead).
++	 */
++	++vcpu->stat.hypercalls;
++	if (!kvm_skip_emulated_instruction(vcpu))
++		return 0;
++
+ 	/* VTL-shared state: GPRs except RSP (RIP/RFLAGS stay private). */
+ 	for (i = 0; i < ARRAY_SIZE(shared_gprs); i++)
+ 		kvm_register_write_raw(target, shared_gprs[i],
+@@ -3371,54 +3467,450 @@ static int kvm_hv_vtl_switch(struct kvm_vcpu *vcpu, bool is_return)
+ 	}
+ 
+ 	/*
+-	 * The target resumes in a hypercall of its own (any time after its
+-	 * very first entry).  Its pending completion delivers the deferred
+-	 * instruction skip and the resume RAX from the shared run struct,
+-	 * exactly as when userspace drives the switch; until then its
+-	 * suspended RIP stays at the vmcall, which the higher VTL can
+-	 * observe (and rewrite) through HvCallGetVpRegisters.  A rewritten
+-	 * RIP suppresses the deferred skip (kvm_hv_hypercall_moved()): the
+-	 * plane resumes exactly where the higher VTL pointed it.
+-	 *
+-	 * The resume value is guest-derived in all three cases (the
+-	 * caller's RAX on a call or a fast return, the control area on a
+-	 * non-fast return): strip the VMM-only RAISE_UD control bit so
+-	 * the completion cannot be made to inject #UD into the suspended
+-	 * plane.
++	 * Deliver the resume RAX.  The normal case has no completion armed
++	 * on the target (its own suspension retired its vmcall, or it was
++	 * preempted by an interrupt entry): write RAX directly, full 64
++	 * bits, as the userspace path does.  A hypercall completion can
++	 * only be armed on a parked plane by an older kernel's switch
++	 * (hcall_resume_pending); feed it through the run union then, with
++	 * the VMM-only RAISE_UD control bit stripped.
+ 	 */
+-	resume &= ~KVM_HV_HCALL_RESULT_RAISE_UD;
+ 	if (target->arch.complete_userspace_io) {
+-		vcpu->run->hyperv.u.hcall.result = resume;
++		vcpu->run->hyperv.u.hcall.result =
++			resume & ~KVM_HV_HCALL_RESULT_RAISE_UD;
+ 		to_hv_vcpu(target)->hcall_resume_pending = false;
+-	} else
+-		/*
+-		 * No completion is armed when the target's suspension
+-		 * already retired its vmcall (forwarded switch) or was a
+-		 * forced interrupt entry: RIP is already where the plane
+-		 * resumes, so deliver the resume RAX directly.  Without
+-		 * this the GPR copy above leaves the switching plane's raw
+-		 * RAX in place and a non-fast return never restores the
+-		 * control-area value.
+-		 */
++	} else {
+ 		kvm_rax_write(target, resume);
++	}
++
++	/* Not consumed: the suspending plane resumes with registers set. */
++	to_hv_vcpu(vcpu)->hcall_resume_pending = false;
+ 
+ 	/*
+-	 * Suspend the current plane in its uncompleted hypercall; the
+-	 * switch back will provide its resume value the same way.  Until
+-	 * it does, hcall_resume_pending marks the run union as not holding
+-	 * this plane's result.
++	 * Source first, then target: with highest-runnable-plane-wins
++	 * selection either order works, and no window leaves both planes
++	 * stopped (the select-plane fallback would force plane 0).
+ 	 */
+-	to_hv_vcpu(vcpu)->hcall_exit_rip = kvm_get_linear_rip(vcpu);
+-	to_hv_vcpu(vcpu)->hcall_resume_pending = true;
+-	vcpu->arch.complete_userspace_io = kvm_hv_hypercall_complete_userspace;
+-
+ 	vcpu->plane_kernel_stopped = true;
+ 	kvm_vcpu_set_plane_stopped(vcpu);
+ 	kvm_vcpu_set_plane_runnable(target);
+ 	kvm_make_request(KVM_REQ_PLANE_RESCHED, vcpu);
++
++	kvm_hv_vtl_switch_count(vcpu, cur, to,
++				is_return ? KVM_HV_VTL_SWITCH_RETURN :
++					    KVM_HV_VTL_SWITCH_CALL, resume);
++	return 1;
++}
++
++/*
++ * In-kernel HvCallModifyVtlProtectionMask (KVM_CAP_HYPERV_VTL_PROT).
++ *
++ * Semantics follow the VMM's implementation (QEMU hv-vsm.c
++ * do_modify_vtl_protection_mask): the target is the explicit input VTL
++ * (must be below the caller) or the VTL right below the caller; READABLE,
++ * WRITABLE and either EXECUTABLE flag clear NR, NW and NX respectively,
++ * other flag bits are ignored; the target VTL's hypercall page and VP
++ * assist pages are skipped; until the caller's VTL has set
++ * EnableVtlProtection the protections are deferred and applied when the
++ * VMM reports the enable.  Calls KVM cannot decide (unreadable input, gfn
++ * beyond the physical address width, missing target plane) go to the VMM
++ * unchanged, before any side effect.
++ */
++#define HVCALL_MODIFY_VTL_PROTECTION_MASK	0x000c
++#define KVM_HV_VTL_PROT_BATCH			512
++#define KVM_HV_VTL_PROT_MAX_GFN			(BIT_ULL(52 - PAGE_SHIFT) - 1)
++
++struct hv_modify_vtl_protection_mask {
++	u64 target_partition_id;
++	u32 map_flags;
++	u8 input_vtl;		/* target_vtl:4, use_target_vtl:1, rsvd:3 */
++	u8 reserved[3];
++} __packed;
++
++enum kvm_hv_vtl_prot_result {
++	KVM_HV_VTL_PROT_FORWARD,	/* hand the call to the VMM */
++	KVM_HV_VTL_PROT_DONE,		/* complete with *result */
++	KVM_HV_VTL_PROT_CONTINUE,	/* rep start advanced, re-execute */
++};
++
++static bool kvm_hv_vtl_prot_is_overlay(struct kvm *kvm, unsigned int target,
++				       gfn_t gfn, u32 flags)
++{
++	struct kvm_plane *plane = kvm->planes[target];
++	gpa_t gpa = gfn_to_gpa(gfn);
++	struct kvm_vcpu *v;
++	unsigned long i;
++	u64 msr;
++
++	msr = READ_ONCE(to_kvm_hv(kvm)->hv_hypercall[target]);
++	if ((msr & HV_X64_MSR_HYPERCALL_ENABLE) &&
++	    (msr & HV_X64_MSR_HYPERCALL_PAGE_ADDRESS_MASK) == gpa)
++		return true;
++
++	plane_for_each_vcpu(i, v, plane) {
++		struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(v);
++
++		if (!hv_vcpu)
++			continue;
++		msr = READ_ONCE(hv_vcpu->hv_vapic);
++		if ((msr & HV_X64_MSR_VP_ASSIST_PAGE_ENABLE) &&
++		    (msr & HV_X64_MSR_VP_ASSIST_PAGE_ADDRESS_MASK) == gpa)
++			return true;
++	}
++
++	/* Opt-in: also exempt the plane's SynIC overlays (not done by QEMU). */
++	return (flags & KVM_HYPERV_VTL_PROT_SKIP_PLANE_OVERLAYS) &&
++	       kvm_plane_overlay_page(plane, gfn);
++}
++
++/*
++ * Complete a tightening for host-side accesses; guest accesses are ordered
++ * by the zap and remote TLB flush already done.  On VMX hosts every host
++ * access gated by an attribute check that can outlive the check is an
++ * attribute-fence window (or a pfncache user, drained by
++ * kvm_attr_fence_sync() too), so draining the open windows gives what an
++ * SRCU grace period gave, without its workqueue and jiffy-granular
++ * retries.  SVM's short-lived vmcb12/hsave/GHCB maps are not bracketed:
++ * keep the grace period there.
++ */
++static void kvm_hv_vtl_prot_sync(struct kvm *kvm)
++{
++	if (boot_cpu_has(X86_FEATURE_VMX))
++		kvm_attr_fence_sync(kvm);
++	else
++		synchronize_srcu_expedited(&kvm->srcu);
++}
++
++/* Defer one gfn's protection until its owner enables enforcement. */
++static int kvm_hv_vtl_prot_defer(struct kvm *kvm, unsigned int target,
++				 gfn_t gfn, unsigned long attrs)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++
++	/*
++	 * The VMM applied an invalid combination at enable time, where it
++	 * failed and left the gfn's previous value: never storing it is the
++	 * same thing.
++	 */
++	if (!kvm_mem_attributes_valid(kvm, attrs))
++		return 0;
++	return xa_err(xa_store(&hv->vtl_prot_pending[target], gfn,
++			       xa_mk_value(attrs), GFP_KERNEL_ACCOUNT));
++}
++
++/*
++ * Apply (or defer) @attrs to gfns[0..n) of plane @target.  Runs are the
++ * maximal ascending-contiguous stretches of the list, split around
++ * overlay pages; on failure *failed is the list index of the failing
++ * run's first element, which is what the VMM reports as reps completed.
++ */
++static int kvm_hv_vtl_prot_apply(struct kvm *kvm, unsigned int target,
++				 const u64 *gfns, unsigned int n,
++				 unsigned long attrs, bool deferred, u32 flags,
++				 bool *need_sync, unsigned int *failed)
++{
++	struct kvm_plane *plane = kvm->planes[target];
++	unsigned int i = 0, j, k, s;
++	int r;
++
++	while (i < n) {
++		for (j = i + 1; j < n && gfns[j] == gfns[j - 1] + 1; j++)
++			;
++		for (k = i; k < j; ) {
++			if (kvm_hv_vtl_prot_is_overlay(kvm, target, gfns[k],
++						       flags)) {
++				k++;
++				continue;
++			}
++			if (deferred) {
++				r = kvm_hv_vtl_prot_defer(kvm, target, gfns[k],
++							  attrs);
++				k++;
++			} else {
++				for (s = k++; k < j &&
++				     !kvm_hv_vtl_prot_is_overlay(kvm, target,
++								 gfns[k], flags);
++				     k++)
++					;
++				r = kvm_plane_set_mem_attributes_locked(plane,
++						gfns[s], gfns[s] + (k - s), attrs,
++						need_sync);
++			}
++			if (r) {
++				*failed = i;
++				return r;
++			}
++		}
++		i = j;
++	}
+ 	return 0;
+ }
+ 
++static enum kvm_hv_vtl_prot_result
++kvm_hv_modify_vtl_protection_mask(struct kvm_vcpu *vcpu,
++				  struct kvm_hv_hcall *hc, u64 *result)
++{
++	struct kvm *kvm = vcpu->kvm;
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	struct hv_modify_vtl_protection_mask in;
++	unsigned int caller = vcpu->plane_level, target;
++	unsigned int n, i, failed = 0;
++	enum kvm_hv_vtl_prot_result res = KVM_HV_VTL_PROT_DONE;
++	unsigned long attrs = 0;
++	bool need_sync = false;
++	u64 *buf = NULL;
++	const u64 *gfns;
++	u32 flags;
++	u16 end;
++	int r;
++
++	BUILD_BUG_ON(sizeof(in) != 16);
++
++	if (!hc->rep_cnt || hc->rep_idx >= hc->rep_cnt) {
++		*result = HV_STATUS_INVALID_HYPERCALL_INPUT;
++		return KVM_HV_VTL_PROT_DONE;
++	}
++	end = min_t(u32, hc->rep_cnt, hc->rep_idx + KVM_HV_VTL_PROT_BATCH);
++	n = end - hc->rep_idx;
++
++	if (hc->fast) {
++		/* Header in RDX:R8, the gfn list packed in XMM0-5. */
++		if (hc->rep_idx ||
++		    hc->rep_cnt > HV_HYPERCALL_MAX_XMM_REGISTERS * 2) {
++			*result = HV_STATUS_INVALID_HYPERCALL_INPUT;
++			return KVM_HV_VTL_PROT_DONE;
++		}
++		memcpy(&in, &hc->ingpa, 8);
++		memcpy((u8 *)&in + 8, &hc->outgpa, 8);
++		kvm_hv_hypercall_read_xmm(hc);
++		gfns = (const u64 *)hc->xmm;
++	} else {
++		/* Read everything up front: no side effects before forwarding. */
++		if (kvm_vcpu_read_guest(vcpu, hc->ingpa, &in, sizeof(in)))
++			return KVM_HV_VTL_PROT_FORWARD;
++		buf = kmalloc_array(n, sizeof(*buf), GFP_KERNEL_ACCOUNT);
++		if (!buf)
++			return KVM_HV_VTL_PROT_FORWARD;
++		if (kvm_vcpu_read_guest(vcpu, hc->ingpa + sizeof(in) +
++					(u64)hc->rep_idx * sizeof(*buf),
++					buf, n * sizeof(*buf))) {
++			kfree(buf);
++			return KVM_HV_VTL_PROT_FORWARD;
++		}
++		gfns = buf;
++	}
++
++	if (in.target_partition_id != HV_PARTITION_ID_SELF) {
++		*result = HV_STATUS_INVALID_PARTITION_ID;
++		goto out_free;
++	}
++	/* 0xff (every bit set) means "the caller's own VTL", like no target. */
++	if ((in.input_vtl & BIT(4)) && in.input_vtl != 0xff) {
++		target = in.input_vtl & 0xf;
++		if (target >= caller) {
++			*result = HV_STATUS_ACCESS_DENIED;
++			goto out_free;
++		}
++	} else if (!caller) {
++		*result = HV_STATUS_INVALID_PARAMETER;
++		goto out_free;
++	} else {
++		target = caller - 1;
++	}
++
++	if (!smp_load_acquire(&kvm->planes[target]))
++		goto forward;
++	for (i = 0; i < n; i++)
++		if (gfns[i] > KVM_HV_VTL_PROT_MAX_GFN)
++			goto forward;
++
++	if (!(in.map_flags & HV_MAP_GPA_READABLE))
++		attrs |= KVM_MEMORY_ATTRIBUTE_NR;
++	if (!(in.map_flags & HV_MAP_GPA_WRITABLE))
++		attrs |= KVM_MEMORY_ATTRIBUTE_NW;
++	if (!(in.map_flags & HV_MAP_GPA_EXECUTABLE))
++		attrs |= KVM_MEMORY_ATTRIBUTE_NX;
++
++	/*
++	 * slots_lock (and vtl_prot_lock, whose holders take slots_lock) must
++	 * not be waited for inside an SRCU read side: memslot updates hold
++	 * slots_lock while waiting for SRCU readers.  Nothing read under
++	 * SRCU is used past this point.
++	 */
++	kvm_vcpu_srcu_read_unlock(vcpu);
++	mutex_lock(&hv->vtl_prot_lock);
++	flags = hv->vtl_prot_flags;
++	if (!(flags & KVM_HYPERV_VTL_PROT_INKERNEL)) {
++		/* Disabled meanwhile: the VMM owns the call after all. */
++		mutex_unlock(&hv->vtl_prot_lock);
++		kvm_vcpu_srcu_read_lock(vcpu);
++		goto forward;
++	}
++	if (hv->vtl_prot_enabled & BIT(caller)) {
++		mutex_lock(&kvm->slots_lock);
++		r = kvm_hv_vtl_prot_apply(kvm, target, gfns, n, attrs, false,
++					  flags, &need_sync, &failed);
++		mutex_unlock(&kvm->slots_lock);
++	} else {
++		r = kvm_hv_vtl_prot_apply(kvm, target, gfns, n, attrs, true,
++					  flags, &need_sync, &failed);
++	}
++	mutex_unlock(&hv->vtl_prot_lock);
++	/*
++	 * At most one host-side drain per pass, and only for tightenings.
++	 * With RELAXED_SYNC it is skipped: guest accesses are already
++	 * ordered by the zap + remote TLB flush above, only host-side
++	 * accesses that checked the old attributes could land after the
++	 * hypercall returns.
++	 */
++	if (need_sync && !(flags & KVM_HYPERV_VTL_PROT_RELAXED_SYNC))
++		kvm_hv_vtl_prot_sync(kvm);
++	kvm_vcpu_srcu_read_lock(vcpu);
++
++	if (r) {
++		*result = HV_STATUS_INVALID_PARAMETER |
++			  ((u64)(hc->rep_idx + failed) << HV_HYPERCALL_REP_COMP_OFFSET);
++	} else if (end < hc->rep_cnt) {
++		/*
++		 * Continue like Hyper-V: advance the rep start index in the
++		 * control word and re-execute the hypercall, so pending
++		 * events are taken between batches and the guest never sees
++		 * a partial completion.
++		 */
++		u64 param = (hc->param & ~HV_HYPERCALL_REP_START_MASK) |
++			    ((u64)end << HV_HYPERCALL_REP_START_OFFSET);
++
++		if (is_64_bit_hypercall(vcpu))
++			kvm_rcx_write(vcpu, param);
++		else
++			kvm_rdx_write(vcpu, param >> 32);
++		res = KVM_HV_VTL_PROT_CONTINUE;
++	} else {
++		*result = HV_STATUS_SUCCESS |
++			  ((u64)end << HV_HYPERCALL_REP_COMP_OFFSET);
++	}
++out_free:
++	kfree(buf);
++	return res;
++forward:
++	kfree(buf);
++	return KVM_HV_VTL_PROT_FORWARD;
++}
++
++/* Apply and drop the protections deferred for plane @target. */
++static int kvm_hv_vtl_prot_flush_pending(struct kvm *kvm, unsigned int target,
++					 bool *need_sync)
++{
++	struct xarray *pending = &to_kvm_hv(kvm)->vtl_prot_pending[target];
++	struct kvm_plane *plane = kvm->planes[target];
++	unsigned long index = 0, end;
++	void *entry;
++	int r, ret = 0;
++
++	lockdep_assert_held(&kvm->slots_lock);
++
++	while (plane && (entry = xa_find(pending, &index, ULONG_MAX,
++					 XA_PRESENT))) {
++		for (end = index + 1; xa_load(pending, end) == entry; end++)
++			;
++		/* Like the VMM's flush: a failing entry keeps its old value. */
++		r = kvm_plane_set_mem_attributes_locked(plane, index, end,
++							xa_to_value(entry),
++							need_sync);
++		if (r && !ret)
++			ret = r;
++		index = end;
++		cond_resched();
++	}
++	xa_destroy(pending);
++	return ret;
++}
++
++int kvm_hv_set_vtl_prot_flags(struct kvm *kvm, u64 flags)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	int r = 0, t;
++
++	if (flags & ~KVM_HYPERV_VTL_PROT_VALID_FLAGS)
++		return -EINVAL;
++	if (!(kvm_supported_mem_attributes(kvm) & KVM_MEMORY_ATTRIBUTE_PROT))
++		return -EINVAL;
++
++	mutex_lock(&hv->vtl_prot_lock);
++	/* Deferred protections would be stranded once the VMM owns 0xc. */
++	if (!(flags & KVM_HYPERV_VTL_PROT_INKERNEL)) {
++		for (t = 0; t < KVM_MAX_PLANES; t++)
++			if (!xa_empty(&hv->vtl_prot_pending[t]))
++				r = -EBUSY;
++	}
++	if (!r)
++		WRITE_ONCE(hv->vtl_prot_flags, flags);
++	mutex_unlock(&hv->vtl_prot_lock);
++	return r;
++}
++
++int kvm_vm_ioctl_hv_vtl_prot(struct kvm *kvm, struct kvm_hyperv_vtl_prot *args)
++{
++	struct kvm_hv *hv = to_kvm_hv(kvm);
++	bool need_sync = false;
++	int r = 0, r2, t;
++
++	if (args->reserved[0] || args->reserved[1])
++		return -EINVAL;
++
++	switch (args->op) {
++	case KVM_HYPERV_VTL_PROT_OP_SET_ENABLED:
++		if (args->vtl >= KVM_MAX_PLANES || args->enabled > 1 ||
++		    args->plane_mask)
++			return -EINVAL;
++		mutex_lock(&hv->vtl_prot_lock);
++		if (args->enabled && !(hv->vtl_prot_enabled & BIT(args->vtl))) {
++			mutex_lock(&kvm->slots_lock);
++			for (t = 0; t < args->vtl; t++) {
++				r2 = kvm_hv_vtl_prot_flush_pending(kvm, t,
++								   &need_sync);
++				if (r2 && !r)
++					r = r2;
++			}
++			mutex_unlock(&kvm->slots_lock);
++		}
++		if (args->enabled)
++			hv->vtl_prot_enabled |= BIT(args->vtl);
++		else
++			hv->vtl_prot_enabled &= ~BIT(args->vtl);
++		mutex_unlock(&hv->vtl_prot_lock);
++		break;
++	case KVM_HYPERV_VTL_PROT_OP_RESET:
++		if (args->vtl || args->enabled ||
++		    (args->plane_mask & ~GENMASK(KVM_MAX_PLANES - 1, 0)))
++			return -EINVAL;
++		mutex_lock(&hv->vtl_prot_lock);
++		hv->vtl_prot_enabled = 0;
++		for (t = 0; t < KVM_MAX_PLANES; t++)
++			xa_destroy(&hv->vtl_prot_pending[t]);
++		mutex_lock(&kvm->slots_lock);
++		for (t = 0; t < KVM_MAX_PLANES; t++) {
++			struct kvm_plane *plane = kvm->planes[t];
++
++			if (!(args->plane_mask & BIT(t)) || !plane)
++				continue;
++			r2 = kvm_plane_clear_prot_attributes_locked(plane,
++								    &need_sync);
++			if (r2 && !r)
++				r = r2;
++		}
++		mutex_unlock(&kvm->slots_lock);
++		mutex_unlock(&hv->vtl_prot_lock);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (need_sync)
++		kvm_hv_vtl_prot_sync(kvm);
++	return r;
++}
++
+ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ {
+ 	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
+@@ -3585,6 +4077,23 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 			break;
+ 		}
+ 		return kvm_hv_hypercall_userspace_exit(vcpu, &hc);
++	case HVCALL_MODIFY_VTL_PROTECTION_MASK:
++		if ((READ_ONCE(to_kvm_hv(vcpu->kvm)->vtl_prot_flags) &
++		     KVM_HYPERV_VTL_PROT_INKERNEL) && !is_guest_mode(vcpu)) {
++			switch (kvm_hv_modify_vtl_protection_mask(vcpu, &hc,
++								  &ret)) {
++			case KVM_HV_VTL_PROT_DONE:
++				goto hypercall_complete;
++			case KVM_HV_VTL_PROT_CONTINUE:
++				return 1;
++			case KVM_HV_VTL_PROT_FORWARD:
++				break;
++			}
++		}
++		if (to_kvm_hv(vcpu->kvm)->hv_forward_hcalls)
++			return kvm_hv_hypercall_userspace_exit(vcpu, &hc);
++		ret = HV_STATUS_INVALID_HYPERCALL_CODE;
++		break;
+ 	case HVCALL_VTL_CALL:
+ 	case HVCALL_VTL_RETURN:
+ 		/* Neither call takes a variable header or rep count. */
+@@ -3592,14 +4101,29 @@ int kvm_hv_hypercall(struct kvm_vcpu *vcpu)
+ 			ret = HV_STATUS_INVALID_HYPERCALL_INPUT;
+ 			break;
+ 		}
+-		if (READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_inkernel_vtl_switch) &&
+-		    !hc.fast &&
+-		    !kvm_hv_vtl_switch(vcpu, hc.code == HVCALL_VTL_RETURN)) {
++		if (READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_inkernel_vtl_switch)) {
++			struct kvm_vcpu *upper;
++
++			if (!hc.fast) {
++				r = kvm_hv_vtl_switch(vcpu,
++						      hc.code == HVCALL_VTL_RETURN);
++				if (r >= 0)
++					return r;
++			}
+ 			/*
+-			 * Suspended mid-hypercall; the pending completion
+-			 * delivers the result when the plane resumes.
++			 * Forwarded: the VMM performs this switch with its
++			 * own copy of the entry registers, so the kernel's
++			 * capture on the higher plane involved is stale from
++			 * here on.
+ 			 */
+-			return 1;
++			upper = vcpu->common->vcpus[hc.code == HVCALL_VTL_RETURN ?
++						    vcpu->plane_level :
++						    min(vcpu->plane_level + 1,
++							KVM_MAX_PLANES - 1)];
++			if (upper && to_hv_vcpu(upper))
++				to_hv_vcpu(upper)->vtl_entry_regs_valid = false;
++			if (vcpu->common->vcpus[0])
++				++vcpu->common->vcpus[0]->stat.hv_vtl_switch_fwd;
+ 		}
+ 		if (to_kvm_hv(vcpu->kvm)->hv_forward_hcalls) {
+ 			/*
+@@ -3648,9 +4172,13 @@ hypercall_complete:
+ void kvm_hv_init_vm(struct kvm *kvm)
+ {
+ 	struct kvm_hv *hv = to_kvm_hv(kvm);
++	int i;
+ 
+ 	mutex_init(&hv->hv_lock);
+ 	idr_init(&hv->conn_to_evt);
++	mutex_init(&hv->vtl_prot_lock);
++	for (i = 0; i < KVM_MAX_PLANES; i++)
++		xa_init(&hv->vtl_prot_pending[i]);
+ }
+ 
+ void kvm_hv_destroy_vm(struct kvm *kvm)
+@@ -3662,6 +4190,8 @@ void kvm_hv_destroy_vm(struct kvm *kvm)
+ 	idr_for_each_entry(&hv->conn_to_evt, eventfd, i)
+ 		eventfd_ctx_put(eventfd);
+ 	idr_destroy(&hv->conn_to_evt);
++	for (i = 0; i < KVM_MAX_PLANES; i++)
++		xa_destroy(&hv->vtl_prot_pending[i]);
+ }
+ 
+ static int kvm_hv_eventfd_assign(struct kvm *kvm, u32 conn_id, int fd)
+diff --git a/arch/x86/kvm/hyperv.h b/arch/x86/kvm/hyperv.h
+index 810055c7130166eda5966cc51e0a7ab37655c2db..0b69e99dd8a2208fe22833b9fcda3a5f223ab907 100644
+--- a/arch/x86/kvm/hyperv.h
++++ b/arch/x86/kvm/hyperv.h
+@@ -124,6 +124,7 @@ static inline bool kvm_hv_synic_auto_eoi_set(struct kvm_vcpu *vcpu, int vector)
+ }
+ 
+ void kvm_hv_vcpu_uninit(struct kvm_vcpu *vcpu);
++void kvm_hv_vcpu_plane_reset(struct kvm_vcpu *vcpu);
+ 
+ bool kvm_hv_assist_page_enabled(struct kvm_vcpu *vcpu);
+ int kvm_hv_get_assist_page(struct kvm_vcpu *vcpu);
+@@ -195,6 +196,8 @@ int kvm_hv_vcpu_init(struct kvm_vcpu *vcpu);
+ void kvm_hv_set_cpuid(struct kvm_vcpu *vcpu, bool hyperv_enabled);
+ int kvm_hv_set_enforce_cpuid(struct kvm_vcpu *vcpu, bool enforce);
+ int kvm_vm_ioctl_hv_eventfd(struct kvm *kvm, struct kvm_hyperv_eventfd *args);
++int kvm_hv_set_vtl_prot_flags(struct kvm *kvm, u64 flags);
++int kvm_vm_ioctl_hv_vtl_prot(struct kvm *kvm, struct kvm_hyperv_vtl_prot *args);
+ int kvm_get_hv_cpuid(struct kvm_vcpu *vcpu, struct kvm_cpuid2 *cpuid,
+ 		     struct kvm_cpuid_entry2 __user *entries);
+ 
+@@ -303,6 +306,7 @@ static inline int kvm_hv_vcpu_init(struct kvm_vcpu *vcpu)
+ 	return 0;
+ }
+ static inline void kvm_hv_vcpu_uninit(struct kvm_vcpu *vcpu) {}
++static inline void kvm_hv_vcpu_plane_reset(struct kvm_vcpu *vcpu) {}
+ static inline bool kvm_hv_hypercall_enabled(struct kvm_vcpu *vcpu)
+ {
+ 	return false;
+diff --git a/arch/x86/kvm/mmu/paging_tmpl.h b/arch/x86/kvm/mmu/paging_tmpl.h
+index 3f1a7156238e1724bd7864c5c73ebe220dbed320..56063ecf8d49bc03fc9f3900cad82a8ced9bff47 100644
+--- a/arch/x86/kvm/mmu/paging_tmpl.h
++++ b/arch/x86/kvm/mmu/paging_tmpl.h
+@@ -343,10 +343,10 @@ static bool FNAME(walk_abort_fault)(struct kvm_vcpu *vcpu,
+  * walk and by the nested inner walks it performs through
+  * kvm_translate_gpa(); the outermost caller zeroes it.
+  */
+-static int FNAME(walk_addr_generic)(struct guest_walker *walker,
+-				    struct kvm_vcpu *vcpu, struct kvm_mmu *mmu,
+-				    gpa_t addr, u64 access, u64 flags,
+-				    u16 *status)
++static int FNAME(__walk_addr_generic)(struct guest_walker *walker,
++				      struct kvm_vcpu *vcpu, struct kvm_mmu *mmu,
++				      gpa_t addr, u64 access, u64 flags,
++				      u16 *status)
+ {
+ 	int ret;
+ 	pt_element_t pte;
+@@ -647,6 +647,24 @@ late_exit:
+ 	return 0;
+ }
+ 
++/*
++ * The walk reads each gPTE through an hva after checking the page's
++ * attributes, and may write A/D bits back through the same hva: the whole
++ * walk is one attribute-fence window.
++ */
++static int FNAME(walk_addr_generic)(struct guest_walker *walker,
++				    struct kvm_vcpu *vcpu, struct kvm_mmu *mmu,
++				    gpa_t addr, u64 access, u64 flags,
++				    u16 *status)
++{
++	int fidx = kvm_attr_fence_enter(vcpu->kvm);
++	int r = FNAME(__walk_addr_generic)(walker, vcpu, mmu, addr, access,
++					   flags, status);
++
++	kvm_attr_fence_exit(vcpu->kvm, fidx);
++	return r;
++}
++
+ static int FNAME(walk_addr)(struct guest_walker *walker,
+ 			    struct kvm_vcpu *vcpu, gpa_t addr, u64 access,
+ 			    u64 flags)
+diff --git a/arch/x86/kvm/trace.h b/arch/x86/kvm/trace.h
+index 0d2dd25bed12b9ecf6d4c75571df155e0b7e5c24..755afdd1d8f38c8896e88f0bbdad76f9a6cd0f79 100644
+--- a/arch/x86/kvm/trace.h
++++ b/arch/x86/kvm/trace.h
+@@ -126,6 +126,39 @@ TRACE_EVENT(kvm_hv_hypercall_done,
+ 	TP_printk("result 0x%llx", __entry->result)
+ );
+ 
++/*
++ * Tracepoint for an in-kernel Hyper-V VTL switch (VSM).  Integers only:
++ * reason 1 = VtlCall, 2 = VtlReturn, 3 = higher-VTL interrupt entry.
++ */
++#define KVM_HV_VTL_SWITCH_CALL		1
++#define KVM_HV_VTL_SWITCH_RETURN	2
++#define KVM_HV_VTL_SWITCH_INTR		3
++
++TRACE_EVENT(kvm_hv_vtl_switch,
++	TP_PROTO(u32 vcpu_id, u32 from, u32 to, u32 reason, u64 rax),
++	TP_ARGS(vcpu_id, from, to, reason, rax),
++
++	TP_STRUCT__entry(
++		__field(__u32, vcpu_id)
++		__field(__u32, from)
++		__field(__u32, to)
++		__field(__u32, reason)
++		__field(__u64, rax)
++	),
++
++	TP_fast_assign(
++		__entry->vcpu_id	= vcpu_id;
++		__entry->from		= from;
++		__entry->to		= to;
++		__entry->reason		= reason;
++		__entry->rax		= rax;
++	),
++
++	TP_printk("vcpu %u vtl %u -> %u reason %u rax 0x%llx",
++		  __entry->vcpu_id, __entry->from, __entry->to,
++		  __entry->reason, __entry->rax)
++);
++
+ /*
+  * Tracepoint for Xen hypercall.
+  */
+diff --git a/arch/x86/kvm/vmx/nested.c b/arch/x86/kvm/vmx/nested.c
+index de5d72502e70c17ea62a0599b357da1f039d2984..dc2a92b83bfbec7caba58e004815b268d7c39fde 100644
+--- a/arch/x86/kvm/vmx/nested.c
++++ b/arch/x86/kvm/vmx/nested.c
+@@ -674,6 +674,7 @@ static inline bool nested_vmx_prepare_msr_bitmap(struct kvm_vcpu *vcpu,
+ 	unsigned long *msr_bitmap_l1;
+ 	unsigned long *msr_bitmap_l0 = vmx->nested.vmcs02.msr_bitmap;
+ 	struct kvm_host_map map;
++	int fidx;
+ 
+ 	/* Nothing to do if the MSR bitmap is not in use.  */
+ 	if (!cpu_has_vmx_msr_bitmap() ||
+@@ -696,8 +697,12 @@ static inline bool nested_vmx_prepare_msr_bitmap(struct kvm_vcpu *vcpu,
+ 			return true;
+ 	}
+ 
+-	if (kvm_vcpu_map_readonly(vcpu, gpa_to_gfn(vmcs12->msr_bitmap), &map))
++	/* The map checks L1's attributes; the merge below reads the page. */
++	fidx = kvm_attr_fence_enter(vcpu->kvm);
++	if (kvm_vcpu_map_readonly(vcpu, gpa_to_gfn(vmcs12->msr_bitmap), &map)) {
++		kvm_attr_fence_exit(vcpu->kvm, fidx);
+ 		return false;
++	}
+ 
+ 	msr_bitmap_l1 = (unsigned long *)map.hva;
+ 
+@@ -780,6 +785,7 @@ static inline bool nested_vmx_prepare_msr_bitmap(struct kvm_vcpu *vcpu,
+ 	nested_vmx_merge_pmu_msr_bitmaps(vcpu, msr_bitmap_l1, msr_bitmap_l0);
+ 
+ 	kvm_vcpu_unmap(vcpu, &map);
++	kvm_attr_fence_exit(vcpu->kvm, fidx);
+ 
+ 	vmx->nested.force_msr_bitmap_recalc = false;
+ 
+diff --git a/arch/x86/kvm/vmx/sgx.c b/arch/x86/kvm/vmx/sgx.c
+index df1d0cf76947531387b804be1710eca9592f7213..8ce484ea9fe443af1d6281b494d6d5b426190858 100644
+--- a/arch/x86/kvm/vmx/sgx.c
++++ b/arch/x86/kvm/vmx/sgx.c
+@@ -389,10 +389,20 @@ int handle_encls(struct kvm_vcpu *vcpu)
+ 		   !sgx_enabled_in_guest_bios(vcpu) || !is_paging(vcpu)) {
+ 		kvm_inject_gp(vcpu, 0);
+ 	} else {
++		int fidx, r = -1;
++
++		/*
++		 * Both leaves check guest pages' attributes in
++		 * sgx_gpa_to_hva() and then let ENCLS access the hvas.
++		 */
++		fidx = kvm_attr_fence_enter(vcpu->kvm);
+ 		if (leaf == ECREATE)
+-			return handle_encls_ecreate(vcpu);
+-		if (leaf == EINIT)
+-			return handle_encls_einit(vcpu);
++			r = handle_encls_ecreate(vcpu);
++		else if (leaf == EINIT)
++			r = handle_encls_einit(vcpu);
++		kvm_attr_fence_exit(vcpu->kvm, fidx);
++		if (r >= 0)
++			return r;
+ 		WARN_ONCE(1, "unexpected exit on ENCLS[%u]", leaf);
+ 		vcpu->run->exit_reason = KVM_EXIT_UNKNOWN;
+ 		vcpu->run->hw.hardware_exit_reason = EXIT_REASON_ENCLS;
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 14afb6587cda526a46109331f6d4664912c6103f..1a1147fd431bd5a2f8aaa8d11ccca153709c0622 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -307,6 +307,10 @@ const struct kvm_stats_desc kvm_vcpu_stats_desc[] = {
+ 	STATS_DESC_COUNTER(VCPU, preemption_other),
+ 	STATS_DESC_IBOOLEAN(VCPU, guest_mode),
+ 	STATS_DESC_COUNTER(VCPU, notify_window_exits),
++	STATS_DESC_COUNTER(VCPU, hv_vtl_call_inkernel),
++	STATS_DESC_COUNTER(VCPU, hv_vtl_return_inkernel),
++	STATS_DESC_COUNTER(VCPU, hv_vtl_intr_inkernel),
++	STATS_DESC_COUNTER(VCPU, hv_vtl_switch_fwd),
+ };
+ 
+ const struct kvm_stats_header kvm_vcpu_stats_header = {
+@@ -515,6 +519,16 @@ unsigned kvm_arch_max_planes(struct kvm *kvm)
+ 	return READ_ONCE(kvm->arch.user_max_planes) ? : 1;
+ }
+ 
++/*
++ * Userspace-declared (software) planes are only used for Hyper-V VSM,
++ * where plane N is VTL N.  Vendor planes (SEV-SNP VMPLs) never set
++ * user_max_planes.
++ */
++bool kvm_arch_planes_are_vtls(struct kvm *kvm)
++{
++	return READ_ONCE(kvm->arch.user_max_planes) > 1;
++}
++
+ struct kvm_plane *x86_alloc_plane(void)
+ {
+ 	/* For better type checking, do not return kzalloc() value directly */
+@@ -3858,7 +3872,7 @@ void kvm_service_local_tlb_flush_requests(struct kvm_vcpu *vcpu)
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_service_local_tlb_flush_requests);
+ 
+-static void record_steal_time(struct kvm_vcpu *vcpu)
++static void __record_steal_time(struct kvm_vcpu *vcpu)
+ {
+ 	struct gfn_to_hva_cache *ghc = &vcpu->arch.st.cache;
+ 	struct kvm_steal_time __user *st;
+@@ -3953,6 +3967,18 @@ static void record_steal_time(struct kvm_vcpu *vcpu)
+ 	mark_page_dirty_in_slot(vcpu->kvm, ghc->memslot, gpa_to_gfn(ghc->gpa));
+ }
+ 
++/*
++ * The steal-time cache's generation check validates the page's attributes;
++ * the check and the user accesses that follow are one attribute-fence window.
++ */
++static void record_steal_time(struct kvm_vcpu *vcpu)
++{
++	int fidx = kvm_attr_fence_enter(vcpu->kvm);
++
++	__record_steal_time(vcpu);
++	kvm_attr_fence_exit(vcpu->kvm, fidx);
++}
++
+ /*
+  * Returns true if the MSR in question is managed via XSTATE, i.e. is context
+  * switched with the rest of guest FPU state.
+@@ -4938,7 +4964,6 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 	case KVM_CAP_HYPERV_CPUID:
+ 	case KVM_CAP_HYPERV_ENFORCE_CPUID:
+ 	case KVM_CAP_SYS_HYPERV_CPUID:
+-	case KVM_CAP_HYPERV_VTL_SWITCH:
+ 	case KVM_CAP_HYPERV_REG_INTERCEPT:
+ 	case KVM_CAP_HYPERV_TLB_FLUSH_INHIBIT:
+ #endif
+@@ -5085,6 +5110,13 @@ int kvm_vm_ioctl_check_extension(struct kvm *kvm, long ext)
+ 	case KVM_CAP_HYPERV_ENLIGHTENED_VMCS:
+ 		r = kvm_x86_ops.nested_ops->enable_evmcs != NULL;
+ 		break;
++	case KVM_CAP_HYPERV_VTL_PROT:
++		r = KVM_HYPERV_VTL_PROT_VALID_FLAGS;
++		break;
++	case KVM_CAP_HYPERV_VTL_SWITCH:
++		/* Was 1 (= ENABLE) before the flags existed. */
++		r = KVM_HYPERV_VTL_SWITCH_VALID_FLAGS;
++		break;
+ #endif
+ 	case KVM_CAP_SMALLER_MAXPHYADDR:
+ 		r = (int) allow_smaller_maxphyaddr;
+@@ -5367,7 +5399,7 @@ void kvm_arch_vcpu_load(struct kvm_vcpu *vcpu, int cpu)
+ 	kvm_make_request(KVM_REQ_STEAL_UPDATE, vcpu);
+ }
+ 
+-static void kvm_steal_time_set_preempted(struct kvm_vcpu *vcpu)
++static void __kvm_steal_time_set_preempted(struct kvm_vcpu *vcpu)
+ {
+ 	struct gfn_to_hva_cache *ghc = &vcpu->arch.st.cache;
+ 	struct kvm_steal_time __user *st;
+@@ -5411,6 +5443,15 @@ static void kvm_steal_time_set_preempted(struct kvm_vcpu *vcpu)
+ 	mark_page_dirty_in_slot(vcpu->kvm, ghc->memslot, gpa_to_gfn(ghc->gpa));
+ }
+ 
++/* As record_steal_time(): runs from the preempt notifier, fence is atomic-safe. */
++static void kvm_steal_time_set_preempted(struct kvm_vcpu *vcpu)
++{
++	int fidx = kvm_attr_fence_enter(vcpu->kvm);
++
++	__kvm_steal_time_set_preempted(vcpu);
++	kvm_attr_fence_exit(vcpu->kvm, fidx);
++}
++
+ void kvm_arch_vcpu_put(struct kvm_vcpu *vcpu)
+ {
+ 	int idx;
+@@ -6418,6 +6459,22 @@ bool kvm_arch_is_vcpu_plane_ioctl(unsigned ioctl)
+ 	}
+ }
+ 
++/*
++ * KVM_PLANE_RUN_STATE_RESET: the VMM resets the machine while this plane
++ * is parked, typically inside the VtlReturn whose completion is still
++ * armed.  Drop everything its last run left to finish on the next one;
++ * the VMM rewrites the architectural state with the usual ioctls.
++ */
++void kvm_arch_vcpu_plane_reset(struct kvm_vcpu *vcpu)
++{
++	vcpu->arch.complete_userspace_io = NULL;
++	vcpu->arch.pio.count = 0;
++	vcpu->mmio_needed = 0;
++	WRITE_ONCE(vcpu->arch.hv_apic_event_pending, false);
++	WRITE_ONCE(vcpu->arch.hv_nmi_event_pending, false);
++	kvm_hv_vcpu_plane_reset(vcpu);
++}
++
+ #ifdef CONFIG_KVM_HYPERV
+ static int kvm_vcpu_ioctl_set_tlb_flush_inhibit(struct kvm_vcpu *vcpu,
+ 						struct kvm_hyperv_tlb_flush_inhibit *set)
+@@ -7072,11 +7129,17 @@ planes_unlock:
+ 		break;
+ 	case KVM_CAP_HYPERV_VTL_SWITCH:
+ 		r = -EINVAL;
+-		if (cap->args[0] & ~1ULL)
++		if (cap->args[0] & ~KVM_HYPERV_VTL_SWITCH_VALID_FLAGS)
+ 			break;
+-		WRITE_ONCE(to_kvm_hv(kvm)->hv_inkernel_vtl_switch, !!cap->args[0]);
++		WRITE_ONCE(to_kvm_hv(kvm)->hv_vtl_switch_xstate,
++			   !!(cap->args[0] & KVM_HYPERV_VTL_SWITCH_XSTATE));
++		WRITE_ONCE(to_kvm_hv(kvm)->hv_inkernel_vtl_switch,
++			   !!(cap->args[0] & KVM_HYPERV_VTL_SWITCH_ENABLE));
+ 		r = 0;
+ 		break;
++	case KVM_CAP_HYPERV_VTL_PROT:
++		r = kvm_hv_set_vtl_prot_flags(kvm, cap->args[0]);
++		break;
+ #endif
+ 	case KVM_CAP_X2APIC_API:
+ 		r = -EINVAL;
+@@ -7919,6 +7982,15 @@ set_pit2_out:
+ 		r = kvm_vm_ioctl_hv_eventfd(kvm, &hvevfd);
+ 		break;
+ 	}
++	case KVM_HYPERV_VTL_PROT: {
++		struct kvm_hyperv_vtl_prot vtl_prot;
++
++		r = -EFAULT;
++		if (copy_from_user(&vtl_prot, argp, sizeof(vtl_prot)))
++			goto out;
++		r = kvm_vm_ioctl_hv_vtl_prot(kvm, &vtl_prot);
++		break;
++	}
+ #endif
+ 	case KVM_SET_PMU_EVENT_FILTER:
+ 		r = kvm_vm_ioctl_set_pmu_event_filter(kvm, argp);
+@@ -8667,7 +8739,7 @@ static int emulator_cmpxchg_emulated(struct x86_emulate_ctxt *ctxt,
+ 	u64 page_line_mask;
+ 	unsigned long hva;
+ 	gpa_t gpa;
+-	int r;
++	int r, fidx;
+ 
+ 	/* guests cmpxchg8b have to be emulated atomically */
+ 	if (bytes > 8 || (bytes & (bytes - 1)))
+@@ -8691,9 +8763,13 @@ static int emulator_cmpxchg_emulated(struct x86_emulate_ctxt *ctxt,
+ 	if (((gpa + bytes - 1) & page_line_mask) != (gpa & page_line_mask))
+ 		goto emul_write;
+ 
++	/* Attribute check in kvm_vcpu_gfn_to_hva(), access by the cmpxchg. */
++	fidx = kvm_attr_fence_enter(vcpu->kvm);
+ 	hva = kvm_vcpu_gfn_to_hva(vcpu, gpa_to_gfn(gpa));
+-	if (kvm_is_error_hva(hva))
++	if (kvm_is_error_hva(hva)) {
++		kvm_attr_fence_exit(vcpu->kvm, fidx);
+ 		goto emul_write;
++	}
+ 
+ 	hva += offset_in_page(gpa);
+ 
+@@ -8713,6 +8789,7 @@ static int emulator_cmpxchg_emulated(struct x86_emulate_ctxt *ctxt,
+ 	default:
+ 		BUG();
+ 	}
++	kvm_attr_fence_exit(vcpu->kvm, fidx);
+ 
+ 	if (r < 0)
+ 		return X86EMUL_UNHANDLEABLE;
+@@ -11473,6 +11550,15 @@ static inline bool kvm_check_plane0_events(struct kvm_vcpu *vcpu)
+ 	if (vcpu->plane_level == 0)
+ 		return false;
+ 
++	/*
++	 * VTL0 interrupts never preempt a higher VTL: they stay pending in
++	 * plane 0 until the higher VTL returns (VINA, owned by the VMM, is
++	 * the architected notification).  Making plane 0 runnable here is
++	 * what starves VTL1 whenever plane 0 is not latched stopped.
++	 */
++	if (kvm_arch_planes_are_vtls(vcpu->kvm))
++		return false;
++
+ 	vcpu_plane0 = vcpu->common->vcpus[0];
+ 
+ 	return kvm_cpu_has_injectable_intr(vcpu_plane0) ||
+@@ -11993,7 +12079,16 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+ 		goto out;
+ 	}
+ 
+-	if (READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_inkernel_vtl_switch)) {
++	/*
++	 * Only a plane that is still the selected one may be preempted: if
++	 * this run already switched away (an in-kernel VtlCall just made
++	 * the higher plane RUNNABLE and stopped this one), a forced entry
++	 * now would rewrite the entered plane's GPRs and overwrite the
++	 * VTL_CALL entry reason in its control area with INTERRUPT.  The
++	 * pending event is delivered by the entered plane itself.
++	 */
++	if (READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_inkernel_vtl_switch) &&
++	    vcpu->plane_state == RUNNABLE) {
+ 		struct kvm_vcpu *higher = kvm_higher_plane_with_event(vcpu);
+ 
+ 		if (higher) {
+@@ -12003,7 +12098,8 @@ static int vcpu_enter_guest(struct kvm_vcpu *vcpu)
+ 			} else {
+ 				/*
+ 				 * Single-shot in in-kernel mode too: the
+-				 * refusal (a failing control-area write;
++				 * refusal (no VP assist page in the target
++				 * yet, or a failing control-area write;
+ 				 * blocked planes are filtered in
+ 				 * kvm_higher_plane_with_event()) cannot
+ 				 * succeed until external action, so consume
+@@ -12882,6 +12978,88 @@ out:
+ 	return r;
+ }
+ 
++#ifdef CONFIG_KVM_HYPERV
++/*
++ * KVM_HYPERV_VTL_SWITCH_XSTATE: carry every guest-supported user xstate
++ * component and PKRU, exactly what the VMM's KVM_GET_XSAVE2 on the source
++ * plane followed by KVM_SET_XSAVE on the target would move, so in-kernel
++ * and userspace switches agree on what is VTL-shared.  Supervisor
++ * components (CET) are not part of the uABI image and stay per-plane.
++ * Returns false when the caller must fall back to the legacy carry.
++ */
++static bool kvm_hv_vtl_carry_xstate(struct kvm_vcpu *prev,
++				    struct kvm_vcpu *vcpu)
++{
++	struct kvm_vcpu_hv *hv_vcpu = to_hv_vcpu(vcpu);
++	unsigned int size = vcpu->arch.guest_fpu.uabi_size;
++	union fpregs_state *buf;
++
++	if (!hv_vcpu || !size || prev->arch.guest_fpu.uabi_size != size ||
++	    fpstate_is_confidential(&prev->arch.guest_fpu) ||
++	    fpstate_is_confidential(&vcpu->arch.guest_fpu))
++		return false;
++
++	if (hv_vcpu->vtl_xsave_size < size) {
++		kvfree(hv_vcpu->vtl_xsave_buf);
++		hv_vcpu->vtl_xsave_size = 0;
++		hv_vcpu->vtl_xsave_buf = kvzalloc(size, GFP_KERNEL_ACCOUNT);
++		if (!hv_vcpu->vtl_xsave_buf)
++			return false;
++		hv_vcpu->vtl_xsave_size = size;
++	}
++	buf = hv_vcpu->vtl_xsave_buf;
++
++	fpu_copy_guest_fpstate_to_uabi(&prev->arch.guest_fpu, buf, size,
++				       prev->arch.guest_supported_xcr0 |
++				       XFEATURE_MASK_FPSSE,
++				       prev->arch.pkru);
++	/* As KVM_SET_XSAVE: XFD-disabled components must be in init state. */
++	buf->xsave.header.xfeatures &= ~vcpu->arch.guest_fpu.fpstate->xfd;
++
++	return !fpu_copy_uabi_to_guest_fpstate(&vcpu->arch.guest_fpu, buf,
++					       kvm_caps.supported_xcr0,
++					       &vcpu->arch.pkru);
++}
++
++/*
++ * Carry the VTL-shared FPU state of the plane an in-kernel VTL switch left
++ * (prev) to the newly selected one.  prev's inner run loop has exited, so
++ * its guest fpstate buffer is current.
++ */
++static void kvm_hv_vtl_carry_fpu(struct kvm_vcpu *prev, struct kvm_vcpu *vcpu)
++{
++	struct fpstate *dst = vcpu->arch.guest_fpu.fpstate;
++	struct fpstate *src = prev->arch.guest_fpu.fpstate;
++
++	if (READ_ONCE(to_kvm_hv(vcpu->kvm)->hv_vtl_switch_xstate) &&
++	    kvm_hv_vtl_carry_xstate(prev, vcpu))
++		return;
++
++	memcpy(&dst->regs.fxsave, &src->regs.fxsave,
++	       sizeof(struct fxregs_state));
++	/*
++	 * Legacy carry: only the FXSAVE area (x87, XMM, MXCSR); the XSAVE
++	 * header and extended components (PKRU in particular) stay
++	 * per-VTL.  Carry the source's FP/SSE xfeatures bits along with the
++	 * area: when the source's components are in init state the saved
++	 * legacy area holds no valid register image (XSAVES skipped it),
++	 * and marking it present would make XRSTOR load zeroes as
++	 * architectural state, MXCSR=0 included.  Without XSAVE the fpstate
++	 * is only the 512-byte legacy area and there is no header to
++	 * maintain.
++	 */
++	if (boot_cpu_has(X86_FEATURE_XSAVE)) {
++		u64 carry = src->regs.xsave.header.xfeatures &
++			    (XFEATURE_MASK_FP | XFEATURE_MASK_SSE);
++
++		dst->regs.xsave.header.xfeatures =
++			(dst->regs.xsave.header.xfeatures &
++			 ~(XFEATURE_MASK_FP | XFEATURE_MASK_SSE)) |
++			carry;
++	}
++}
++#endif
++
+ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu_plane0)
+ {
+ 	struct kvm_vcpu_common *common = vcpu_plane0->common;
+@@ -12908,37 +13086,8 @@ int kvm_arch_vcpu_ioctl_run(struct kvm_vcpu *vcpu_plane0)
+ 			common->vtl_fpu_from = -1;
+ 			if (prev && prev != vcpu &&
+ 			    prev->arch.guest_fpu.fpstate &&
+-			    vcpu->arch.guest_fpu.fpstate) {
+-				struct fpstate *dst = vcpu->arch.guest_fpu.fpstate;
+-				struct fpstate *src = prev->arch.guest_fpu.fpstate;
+-
+-				memcpy(&dst->regs.fxsave, &src->regs.fxsave,
+-				       sizeof(struct fxregs_state));
+-				/*
+-				 * Only the legacy FXSAVE area (x87, XMM,
+-				 * MXCSR) is VTL-shared; the XSAVE header and
+-				 * extended components (PKRU in particular)
+-				 * stay per-VTL.  Carry the source's FP/SSE
+-				 * xfeatures bits along with the area: when
+-				 * the source's components are in init state
+-				 * the saved legacy area holds no valid
+-				 * register image (XSAVES skipped it), and
+-				 * marking it present would make XRSTOR load
+-				 * zeroes as architectural state, MXCSR=0
+-				 * included.  Without XSAVE the fpstate is
+-				 * only the 512-byte legacy area and there is
+-				 * no header to maintain.
+-				 */
+-				if (boot_cpu_has(X86_FEATURE_XSAVE)) {
+-					u64 carry = src->regs.xsave.header.xfeatures &
+-						    (XFEATURE_MASK_FP | XFEATURE_MASK_SSE);
+-
+-					dst->regs.xsave.header.xfeatures =
+-						(dst->regs.xsave.header.xfeatures &
+-						 ~(XFEATURE_MASK_FP | XFEATURE_MASK_SSE)) |
+-						carry;
+-				}
+-			}
++			    vcpu->arch.guest_fpu.fpstate)
++				kvm_hv_vtl_carry_fpu(prev, vcpu);
+ 		}
+ #endif
+ 
+diff --git a/include/linux/kvm_host.h b/include/linux/kvm_host.h
+index ae1063474aa440aee4eb5c1d6c99b86fe893677e..582f31f139ae568cb98bbc6bd9990b77ed47d886 100644
+--- a/include/linux/kvm_host.h
++++ b/include/linux/kvm_host.h
+@@ -344,6 +344,8 @@ struct kvm_vcpu_common {
+ 
+ 	/* Currently active VCPU */
+ 	struct kvm_vcpu *current_vcpu;
++	/* VTL planes: who last made plane 0 RUNNABLE (inversion reports) */
++	unsigned long plane0_runnable_ip;
+ 
+ #ifdef CONFIG_KVM_HYPERV
+ 	/*
+@@ -506,6 +508,8 @@ static inline void kvm_vcpu_cancel_vtl_fpu_carry(struct kvm_vcpu_common *common)
+ void kvm_vcpu_set_plane_runnable(struct kvm_vcpu *vcpu);
+ void kvm_vcpu_set_plane_stopped(struct kvm_vcpu *vcpu);
+ void kvm_arch_vcpu_plane_stopped(struct kvm_vcpu *vcpu);
++void kvm_arch_vcpu_plane_reset(struct kvm_vcpu *vcpu);
++bool kvm_arch_planes_are_vtls(struct kvm *kvm);
+ struct kvm_vcpu *kvm_vcpu_select_plane(struct kvm_vcpu *vcpu);
+ 
+ static inline bool kvm_vcpu_wants_to_run(struct kvm_vcpu *vcpu)
+@@ -960,6 +964,14 @@ struct kvm_plane {
+ struct page *kvm_plane_overlay_page(struct kvm_plane *plane, gfn_t gfn);
+ unsigned long kvm_plane_overlay_uaddr(struct kvm_plane *plane, gfn_t gfn);
+ 
++#ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
++/* Per-CPU entry/exit counts of attribute-gated accesses, two ranks. */
++struct kvm_attr_fence_cpu {
++	unsigned long enter[2];
++	unsigned long exit[2];
++};
++#endif
++
+ struct kvm {
+ #ifdef KVM_HAVE_MMU_RWLOCK
+ 	rwlock_t mmu_lock;
+@@ -1072,6 +1084,17 @@ struct kvm {
+ 		struct xarray array;
+ 		u64 generation;
+ 	} mem_attrs;
++	/*
++	 * Attribute fence: host-side accesses to guest memory that are gated
++	 * by a memory attribute check run inside kvm_attr_fence_enter/exit;
++	 * kvm_attr_fence_sync() waits, synchronously, for every such window
++	 * that may have checked attributes before the caller's update.
++	 */
++	struct {
++		unsigned long idx;
++		struct mutex lock;
++		struct kvm_attr_fence_cpu __percpu *pcpu;
++	} attr_fence;
+ #endif
+ 	char stats_id[KVM_STATS_NAME_SIZE];
+ };
+@@ -1576,6 +1599,7 @@ int kvm_gfn_to_hva_cache_init(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ 
+ #define __kvm_get_guest(kvm, gfn, offset, v)				\
+ ({									\
++	int __fidx = kvm_attr_fence_enter(kvm);				\
+ 	unsigned long __addr = gfn_to_hva(kvm, gfn);			\
+ 	typeof(v) __user *__uaddr = (typeof(__uaddr))(__addr + offset);	\
+ 	int __ret = -EFAULT;						\
+@@ -1583,6 +1607,7 @@ int kvm_gfn_to_hva_cache_init(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ 	if (!kvm_is_error_hva(__addr) &&                                \
+ 	    kvm_mem_attributes_may_read_gfn(kvm, gfn))		\
+ 		__ret = get_user(v, __uaddr);				\
++	kvm_attr_fence_exit(kvm, __fidx);				\
+ 	__ret;								\
+ })
+ 
+@@ -1597,6 +1622,7 @@ int kvm_gfn_to_hva_cache_init(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ 
+ #define __kvm_put_guest(kvm, gfn, offset, v)				\
+ ({									\
++	int __fidx = kvm_attr_fence_enter(kvm);				\
+ 	unsigned long __addr = gfn_to_hva(kvm, gfn);			\
+ 	typeof(v) __user *__uaddr = (typeof(__uaddr))(__addr + offset);	\
+ 	int __ret = -EFAULT;						\
+@@ -1604,6 +1630,7 @@ int kvm_gfn_to_hva_cache_init(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ 	if (!kvm_is_error_hva(__addr) &&                                \
+ 	    kvm_mem_attributes_may_write_gfn(kvm, gfn))		\
+ 		__ret = put_user(v, __uaddr);				\
++	kvm_attr_fence_exit(kvm, __fidx);				\
+ 	if (!__ret)							\
+ 		mark_page_dirty(kvm, gfn);				\
+ 	__ret;								\
+@@ -2855,10 +2882,45 @@ static inline u64 kvm_mem_attributes_generation(struct kvm *kvm)
+ 
+ bool kvm_range_has_memory_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+ 				     unsigned long mask, unsigned long attrs);
++int kvm_plane_set_mem_attributes_locked(struct kvm_plane *plane, gfn_t start,
++					gfn_t end, unsigned long attributes,
++					bool *need_sync);
++int kvm_plane_clear_prot_attributes_locked(struct kvm_plane *plane,
++					   bool *need_sync);
+ bool kvm_plane_range_has_any_attrs(struct kvm_plane *plane, gfn_t start,
+ 				   gfn_t end);
+ bool kvm_range_has_any_memory_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
+ 					unsigned long mask);
++/*
++ * Bracket a host-side guest memory access whose permission comes from a
++ * memory attribute check: enter before reading the attributes, exit once
++ * the access (or the decision not to access) is complete.  Usable in any
++ * context.  The window may sleep (e.g. fault in a page) but must never
++ * wait for anything that itself waits in kvm_attr_fence_sync().
++ */
++static __always_inline int kvm_attr_fence_enter(struct kvm *kvm)
++{
++	int idx = READ_ONCE(kvm->attr_fence.idx) & 1;
++
++	this_cpu_inc(kvm->attr_fence.pcpu->enter[idx]);
++	/*
++	 * Pairs with the first smp_mb() in kvm_attr_fence_sync(): either the
++	 * syncing writer counts this entry, or the attribute check that
++	 * follows observes the writer's update.
++	 */
++	smp_mb();
++	return idx;
++}
++
++static __always_inline void kvm_attr_fence_exit(struct kvm *kvm, int idx)
++{
++	/* The guarded access is complete before the exit is counted. */
++	smp_mb();
++	this_cpu_inc(kvm->attr_fence.pcpu->exit[idx]);
++}
++
++void kvm_attr_fence_sync(struct kvm *kvm);
++
+ bool kvm_any_plane_range_has_rw_memory_protections(struct kvm *kvm,
+ 						   gfn_t start, gfn_t end);
+ bool kvm_arch_pre_set_memory_attributes(struct kvm *kvm,
+@@ -2904,6 +2966,16 @@ static inline bool kvm_range_has_any_memory_attributes(struct kvm *kvm,
+ {
+ 	return false;
+ }
++static inline int kvm_attr_fence_enter(struct kvm *kvm)
++{
++	return 0;
++}
++static inline void kvm_attr_fence_exit(struct kvm *kvm, int idx)
++{
++}
++static inline void kvm_attr_fence_sync(struct kvm *kvm)
++{
++}
+ static inline bool kvm_any_plane_range_has_rw_memory_protections(struct kvm *kvm,
+ 								 gfn_t start,
+ 								 gfn_t end)
+diff --git a/include/uapi/linux/kvm.h b/include/uapi/linux/kvm.h
+index 81b1fa4d25ce7e170dfb94e1dcc6faeb71946538..7d16d190d0a308fd5b911287d780a78ce0464410 100644
+--- a/include/uapi/linux/kvm.h
++++ b/include/uapi/linux/kvm.h
+@@ -1100,10 +1100,35 @@ struct kvm_enable_cap {
+ #define KVM_HV_HCALL_RESULT_RAISE_UD	(1ULL << 63)
+ #define KVM_CAP_HCALL_FAULT_EXIT 252
+ #define KVM_CAP_HYPERV_VTL_SWITCH 253
++/*
++ * KVM_ENABLE_CAP(KVM_CAP_HYPERV_VTL_SWITCH) args[0] flags; CHECK_EXTENSION
++ * returns the valid mask.  ENABLE: VtlCall/VtlReturn and higher-VTL
++ * interrupt entries switch planes in the kernel (the vmcall is retired
++ * before the switch, as on the userspace path).  XSTATE: an in-kernel
++ * switch carries every guest-supported user xstate component (and PKRU)
++ * like KVM_GET_XSAVE2 + KVM_SET_XSAVE, not only the legacy FXSAVE area.
++ */
++#define KVM_HYPERV_VTL_SWITCH_ENABLE		(1ULL << 0)
++#define KVM_HYPERV_VTL_SWITCH_XSTATE		(1ULL << 1)
++#define KVM_HYPERV_VTL_SWITCH_VALID_FLAGS	(KVM_HYPERV_VTL_SWITCH_ENABLE | \
++						 KVM_HYPERV_VTL_SWITCH_XSTATE)
+ #define KVM_CAP_HYPERV_REG_INTERCEPT 254
+ #define KVM_CAP_HYPERV_TLB_FLUSH_INHIBIT 255
+ #define KVM_CAP_TRANSLATE2 256
+ #define KVM_CAP_PLANE_MEMORY_OVERLAYS 257
++/*
++ * In-kernel HvCallModifyVtlProtectionMask.  KVM_ENABLE_CAP args[0] takes
++ * KVM_HYPERV_VTL_PROT_* flags; the protection state is then driven with
++ * the KVM_HYPERV_VTL_PROT VM ioctl.
++ */
++#define KVM_CAP_HYPERV_VTL_PROT 258
++#define KVM_HYPERV_VTL_PROT_INKERNEL		(1ULL << 0)
++#define KVM_HYPERV_VTL_PROT_SKIP_PLANE_OVERLAYS	(1ULL << 1)
++/* Skip the SRCU grace period after tightening in the hypercall path. */
++#define KVM_HYPERV_VTL_PROT_RELAXED_SYNC	(1ULL << 2)
++#define KVM_HYPERV_VTL_PROT_VALID_FLAGS	(KVM_HYPERV_VTL_PROT_INKERNEL | \
++					 KVM_HYPERV_VTL_PROT_SKIP_PLANE_OVERLAYS | \
++					 KVM_HYPERV_VTL_PROT_RELAXED_SYNC)
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;
+@@ -1473,6 +1498,12 @@ struct kvm_plane_memory_overlay {
+ #define   KVM_PLANE_RUN_STATE_STOPPED	0
+ #define   KVM_PLANE_RUN_STATE_RUNNABLE	1
+ #define   KVM_PLANE_RUN_STATE_KERNEL_STOPPED	2
++/*
++ * Set-only, planes above 0, for VMM machine reset: stop the plane as
++ * STOPPED does and drop the deferred work its last run left (a pending
++ * userspace completion, in-kernel VTL switch state).  Reads back as STOPPED.
++ */
++#define   KVM_PLANE_RUN_STATE_RESET	3
+ 
+ /*
+  * ioctls for vcpu fds
+@@ -1812,4 +1843,25 @@ struct kvm_hyperv_tlb_flush_inhibit {
+ 	__u8  reserved[5];
+ };
+ 
++/* Available with KVM_CAP_HYPERV_VTL_PROT */
++#define KVM_HYPERV_VTL_PROT	_IOW(KVMIO,  0xd7, struct kvm_hyperv_vtl_prot)
++
++struct kvm_hyperv_vtl_prot {
++	__u32 op;
++/*
++ * VsmPartitionConfig.EnableVtlProtection of @vtl changed to @enabled.
++ * Enabling applies the protections KVM deferred for the VTLs below @vtl.
++ */
++#define KVM_HYPERV_VTL_PROT_OP_SET_ENABLED	1
++/*
++ * Machine reset: forget enable state and deferred protections, and clear
++ * the NR/NW/NX attributes of every plane in @plane_mask.
++ */
++#define KVM_HYPERV_VTL_PROT_OP_RESET		2
++	__u32 vtl;
++	__u32 enabled;
++	__u32 plane_mask;
++	__u64 reserved[2];
++};
++
+ #endif /* __LINUX_KVM_H */
+diff --git a/virt/kvm/kvm_main.c b/virt/kvm/kvm_main.c
+index 567ba150b8ed90b8e3b23c74ea43c74f24f7ba66..f2c7e3d7d37544d7bac8d66c83b9f660b8f68aec 100644
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -13,6 +13,7 @@
+ #include <kvm/iodev.h>
+ 
+ #include <linux/kvm_host.h>
++#include <linux/delay.h>
+ #include <linux/kvm.h>
+ #include <linux/module.h>
+ #include <linux/errno.h>
+@@ -1326,6 +1327,114 @@ static void kvm_destroy_planes(struct kvm *kvm)
+ 	}
+ }
+ 
++#ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
++static int kvm_attr_fence_init(struct kvm *kvm)
++{
++	mutex_init(&kvm->attr_fence.lock);
++	kvm->attr_fence.pcpu = alloc_percpu_gfp(struct kvm_attr_fence_cpu,
++						GFP_KERNEL_ACCOUNT);
++	return kvm->attr_fence.pcpu ? 0 : -ENOMEM;
++}
++
++static void kvm_attr_fence_free(struct kvm *kvm)
++{
++	free_percpu(kvm->attr_fence.pcpu);
++	kvm->attr_fence.pcpu = NULL;
++}
++
++/*
++ * True if every window that entered rank @idx, and whose entry is visible
++ * here, has exited.  Exits are summed first: an exit counted below
++ * happened after its own entry, so (with the barrier) that entry is
++ * counted as well, and equal sums cannot hide an open window.  This is
++ * the SRCU reader-count argument (srcu_readers_active_idx_check()).
++ */
++static bool kvm_attr_fence_idle(struct kvm *kvm, int idx)
++{
++	unsigned long enter = 0, exit = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu)
++		exit += READ_ONCE(per_cpu_ptr(kvm->attr_fence.pcpu, cpu)->exit[idx]);
++	smp_mb();
++	for_each_possible_cpu(cpu)
++		enter += READ_ONCE(per_cpu_ptr(kvm->attr_fence.pcpu, cpu)->enter[idx]);
++	return enter == exit;
++}
++
++static void kvm_attr_fence_wait(struct kvm *kvm, int idx)
++{
++	unsigned int spins = 0;
++
++	while (!kvm_attr_fence_idle(kvm, idx)) {
++		/* Windows are a few-byte copy; only a page fault takes long. */
++		if (++spins < 256)
++			cpu_relax();
++		else
++			usleep_range(5, 20);
++	}
++}
++
++/*
++ * Wait until no host-side access gated by an attribute check made before
++ * this call can still be in progress.  The caller has stored the new
++ * attributes; it must not be inside an attribute-fence window itself.
++ *
++ * A window whose entry the scans miss entered after the first smp_mb()
++ * below, so its attribute check (ordered after the entry by the barrier in
++ * kvm_attr_fence_enter()) observes the new attributes.  Every other window
++ * is counted in one of the two ranks, and both ranks are drained.  The
++ * flip in between only provides forward progress: new windows go to the
++ * rank already drained.  No workqueue and no timer: the cost is a few
++ * per-CPU counter scans plus the remaining length of the open windows.
++ */
++void kvm_attr_fence_sync(struct kvm *kvm)
++{
++	unsigned long idx;
++
++	might_sleep();
++	mutex_lock(&kvm->attr_fence.lock);
++	smp_mb();	/* attribute stores before the scans */
++	idx = kvm->attr_fence.idx;
++	kvm_attr_fence_wait(kvm, (idx + 1) & 1);
++	WRITE_ONCE(kvm->attr_fence.idx, idx + 1);
++	smp_mb();	/* flip before draining the old rank */
++	kvm_attr_fence_wait(kvm, idx & 1);
++	smp_mb();	/* drained windows before the caller's next step */
++	mutex_unlock(&kvm->attr_fence.lock);
++
++#ifdef CONFIG_HAVE_KVM_PFNCACHE
++	{
++		struct gfn_to_pfn_cache *gpc;
++
++		/*
++		 * pfncache users access the page under gpc->lock (read)
++		 * after kvm_gpc_check(), which compares the attribute
++		 * generation the caller already bumped: once each lock has
++		 * been taken for write, no user that validated against the
++		 * old attributes is left.
++		 */
++		spin_lock(&kvm->gpc_lock);
++		list_for_each_entry(gpc, &kvm->gpc_list, list) {
++			write_lock_irq(&gpc->lock);
++			write_unlock_irq(&gpc->lock);
++		}
++		spin_unlock(&kvm->gpc_lock);
++	}
++#endif
++}
++EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_attr_fence_sync);
++#else
++static inline int kvm_attr_fence_init(struct kvm *kvm)
++{
++	return 0;
++}
++
++static inline void kvm_attr_fence_free(struct kvm *kvm)
++{
++}
++#endif
++
+ static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
+ {
+ 	struct kvm *kvm = kvm_arch_alloc_vm();
+@@ -1378,6 +1487,8 @@ static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
+ 		goto out_err_no_srcu;
+ 	if (init_srcu_struct(&kvm->irq_srcu))
+ 		goto out_err_no_irq_srcu;
++	if (kvm_attr_fence_init(kvm))
++		goto out_err_no_attr_fence;
+ 
+ 	r = kvm_init_irq_routing(kvm);
+ 	if (r)
+@@ -1458,6 +1569,8 @@ out_err_no_arch_destroy_vm:
+ 		kfree(kvm_get_bus_for_destruction(kvm, i));
+ 	kvm_free_irq_routing(kvm);
+ out_err_no_irq_routing:
++	kvm_attr_fence_free(kvm);
++out_err_no_attr_fence:
+ 	cleanup_srcu_struct(&kvm->irq_srcu);
+ out_err_no_irq_srcu:
+ 	cleanup_srcu_struct(&kvm->srcu);
+@@ -1541,6 +1654,7 @@ static void kvm_destroy_vm(struct kvm *kvm)
+ 	cleanup_srcu_struct(&kvm->srcu);
+ #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
+ 	xa_destroy(&kvm->mem_attrs.array);
++	kvm_attr_fence_free(kvm);
+ #endif
+ 	kvm_destroy_planes(kvm);
+ 	kvm_arch_free_vm(kvm);
+@@ -2896,9 +3010,140 @@ static bool kvm_pre_set_memory_attributes(struct kvm *kvm,
+ 	return kvm_arch_pre_set_memory_attributes(kvm, range);
+ }
+ 
++/*
++ * Pre-set handler for a pure loosening (no gfn gains an NR/NW/NX bit):
++ * existing SPTEs and TLB entries are at most as permissive as the new
++ * attributes, so nothing is zapped or flushed.  The range still joins the
++ * invalidation so that a fault racing with the update, having sampled the
++ * new (looser) attributes but the old hugepage mixed state, retries
++ * instead of installing a huge mapping over still-protected neighbours.
++ */
++static bool kvm_pre_loosen_memory_attributes(struct kvm *kvm,
++					     struct kvm_gfn_range *range)
++{
++	kvm_mmu_invalidate_range_add(kvm, range->start, range->end);
++	return false;
++}
++
++enum kvm_attr_change {
++	KVM_ATTR_NOOP,
++	KVM_ATTR_LOOSEN,
++	KVM_ATTR_TIGHTEN,
++};
++
++/*
++ * Classify setting @attributes on [@start, @end) of @plane against the
++ * current values.  Anything but a pure removal of protection bits
++ * (including a change of non-protection attributes) is TIGHTEN, i.e.
++ * takes the full zap/flush/synchronize path.
++ */
++static enum kvm_attr_change kvm_plane_attr_change(struct kvm_plane *plane,
++						  gfn_t start, gfn_t end,
++						  unsigned long attributes)
++{
++	enum kvm_attr_change kind = KVM_ATTR_NOOP;
++	gfn_t gfn;
++
++	for (gfn = start; gfn < end; gfn++) {
++		unsigned long old = kvm_plane_get_memory_attributes(plane, gfn);
++
++		if (old == attributes)
++			continue;
++		if ((attributes & ~old) ||
++		    ((old ^ attributes) & ~KVM_MEMORY_ATTRIBUTE_PROT))
++			return KVM_ATTR_TIGHTEN;
++		kind = KVM_ATTR_LOOSEN;
++	}
++	return kind;
++}
++
++static int __kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
++					  gfn_t end, unsigned long attributes,
++					  bool fast_paths, bool *need_sync);
++
+ /* Set @attributes for the gfn range [@start, @end). */
+ static int kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 					gfn_t end, unsigned long attributes)
++{
++	struct kvm *kvm = plane->kvm;
++	bool sync = false;
++	int r;
++
++	mutex_lock(&kvm->slots_lock);
++	r = __kvm_plane_set_mem_attributes(plane, start, end, attributes,
++					   false, &sync);
++	mutex_unlock(&kvm->slots_lock);
++	if (sync)
++		synchronize_srcu_expedited(&kvm->srcu);
++
++	return r;
++}
++
++/*
++ * In-kernel variant for callers that batch several ranges (Hyper-V
++ * HvCallModifyVtlProtectionMask): the caller holds slots_lock, and must not
++ * hold kvm->srcu (memslot updates wait for SRCU readers under slots_lock).
++ * Unchanged ranges are skipped on every plane, and pure loosenings neither
++ * zap nor flush nor need an SRCU grace period.  *@need_sync is set when
++ * the caller must synchronize_srcu_expedited(&kvm->srcu) after dropping
++ * slots_lock, before reporting the change as complete.
++ */
++int kvm_plane_set_mem_attributes_locked(struct kvm_plane *plane, gfn_t start,
++					gfn_t end, unsigned long attributes,
++					bool *need_sync)
++{
++	lockdep_assert_held(&plane->kvm->slots_lock);
++
++	if (start >= end || !kvm_mem_attributes_valid(plane->kvm, attributes))
++		return -EINVAL;
++	if (plane->level &&
++	    (attributes & ~(unsigned long)KVM_MEMORY_ATTRIBUTE_PROT))
++		return -EINVAL;
++
++	return __kvm_plane_set_mem_attributes(plane, start, end, attributes,
++					      true, need_sync);
++}
++
++/*
++ * Clear NR/NW/NX on every gfn of @plane that has any of them, keeping the
++ * other attribute bits.  Runs of identical values are updated together.
++ */
++int kvm_plane_clear_prot_attributes_locked(struct kvm_plane *plane,
++					   bool *need_sync)
++{
++	struct xarray *attr_array = kvm_plane_mem_attr_array(plane);
++	unsigned long index = 0;
++	void *entry;
++	int r;
++
++	lockdep_assert_held(&plane->kvm->slots_lock);
++
++	while ((entry = xa_find(attr_array, &index, ULONG_MAX, XA_PRESENT))) {
++		unsigned long val;
++		gfn_t end;
++
++		if (!xa_is_value(entry) ||
++		    !(xa_to_value(entry) & KVM_MEMORY_ATTRIBUTE_PROT)) {
++			index++;
++			continue;
++		}
++		val = xa_to_value(entry);
++		for (end = index + 1; xa_load(attr_array, end) == entry; end++)
++			;
++		r = __kvm_plane_set_mem_attributes(plane, index, end,
++				val & ~(unsigned long)KVM_MEMORY_ATTRIBUTE_PROT,
++				true, need_sync);
++		if (r)
++			return r;
++		index = end;
++		cond_resched();
++	}
++	return 0;
++}
++
++static int __kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
++					  gfn_t end, unsigned long attributes,
++					  bool fast_paths, bool *need_sync)
+ {
+ 	struct kvm *kvm = plane->kvm;
+ 	struct xarray *attr_array = kvm_plane_mem_attr_array(plane);
+@@ -2930,16 +3175,30 @@ static int kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 	if (plane->level)
+ 		post_set_range.handler = kvm_arch_post_set_plane_memory_attributes;
+ 
+-	mutex_lock(&kvm->slots_lock);
++	lockdep_assert_held(&kvm->slots_lock);
+ 
+ 	/* Nothing to do if the entire range has the desired attributes. */
+ 	if (!plane->level &&
+ 	    kvm_range_has_memory_attributes(kvm, start, end, ~0, attributes))
+-		goto out_unlock;
++		goto out;
++
++	if (fast_paths) {
++		switch (kvm_plane_attr_change(plane, start, end, attributes)) {
++		case KVM_ATTR_NOOP:
++			goto out;
++		case KVM_ATTR_LOOSEN:
++			pre_set_range.handler = kvm_pre_loosen_memory_attributes;
++			pre_set_range.flush_on_ret = false;
++			goto reserve;
++		case KVM_ATTR_TIGHTEN:
++			break;
++		}
++	}
+ 
+ 	sync = kvm_range_memory_attributes_need_sync(plane, start, end,
+ 						     attributes);
+ 
++reserve:
+ 	trace_kvm_vm_set_mem_attributes(start, end, attributes, sync,
+ 					kvm->mem_attrs.generation + 1);
+ 
+@@ -2959,7 +3218,7 @@ static int kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 			 */
+ 			while (i-- > start)
+ 				xa_release(attr_array, i);
+-			goto out_unlock;
++			goto out;
+ 		}
+ 
+ 		cond_resched();
+@@ -2994,10 +3253,9 @@ static int kvm_plane_set_mem_attributes(struct kvm_plane *plane, gfn_t start,
+ 		kvm_arch_post_set_memory_attributes_unlocked(kvm);
+ 	}
+ 
+-out_unlock:
+-	mutex_unlock(&kvm->slots_lock);
++out:
+ 	if (sync)
+-		synchronize_srcu_expedited(&kvm->srcu);
++		*need_sync = true;
+ 
+ 	return r;
+ }
+@@ -3674,7 +3932,7 @@ static int __kvm_read_guest_page(struct kvm_plane *plane,
+ 				 gfn_t gfn, void *data, int offset, int len,
+ 				 unsigned long attr)
+ {
+-	int r;
++	int r, fidx;
+ 	unsigned long addr;
+ 	unsigned long attrs;
+ 
+@@ -3685,14 +3943,12 @@ static int __kvm_read_guest_page(struct kvm_plane *plane,
+ 	if (kvm_is_error_hva(addr))
+ 		return -EFAULT;
+ 
++	fidx = kvm_attr_fence_enter(plane->kvm);
+ 	attrs = kvm_plane_get_memory_attributes(plane, gfn);
+-	if (attrs & attr)
+-		return -EFAULT;
+-
+-	r = __copy_from_user(data, (void __user *)addr + offset, len);
+-	if (r)
+-		return -EFAULT;
+-	return 0;
++	r = (attrs & attr) ? -EFAULT :
++	    __copy_from_user(data, (void __user *)addr + offset, len);
++	kvm_attr_fence_exit(plane->kvm, fidx);
++	return r ? -EFAULT : 0;
+ }
+ 
+ int kvm_read_guest_page(struct kvm *kvm, gfn_t gfn, void *data, int offset,
+@@ -3769,24 +4025,26 @@ static int __kvm_read_guest_atomic(struct kvm_plane *plane,
+ 				   struct kvm_memory_slot *slot, gfn_t gfn,
+ 				   void *data, int offset, unsigned long len)
+ {
+-	int r;
++	int r, fidx;
+ 	unsigned long addr;
+ 
+ 	if (WARN_ON_ONCE(offset + len > PAGE_SIZE))
+ 		return -EFAULT;
+ 
+-	if (!kvm_mem_attributes_may_read(kvm_plane_get_memory_attributes(plane, gfn)))
+-		return -EFAULT;
+-
+ 	addr = gfn_to_hva_memslot_prot(slot, gfn, NULL);
+ 	if (kvm_is_error_hva(addr))
+ 		return -EFAULT;
+-	pagefault_disable();
+-	r = __copy_from_user_inatomic(data, (void __user *)addr + offset, len);
+-	pagefault_enable();
+-	if (r)
+-		return -EFAULT;
+-	return 0;
++
++	fidx = kvm_attr_fence_enter(plane->kvm);
++	if (!kvm_mem_attributes_may_read(kvm_plane_get_memory_attributes(plane, gfn))) {
++		r = -EFAULT;
++	} else {
++		pagefault_disable();
++		r = __copy_from_user_inatomic(data, (void __user *)addr + offset, len);
++		pagefault_enable();
++	}
++	kvm_attr_fence_exit(plane->kvm, fidx);
++	return r ? -EFAULT : 0;
+ }
+ 
+ int kvm_vcpu_read_guest_atomic(struct kvm_vcpu *vcpu, gpa_t gpa,
+@@ -3805,7 +4063,7 @@ static int __kvm_write_guest_page(struct kvm_plane *plane, struct kvm *kvm,
+ 				  struct kvm_memory_slot *memslot, gfn_t gfn,
+ 			          const void *data, int offset, int len)
+ {
+-	int r;
++	int r, fidx;
+ 	unsigned long addr;
+ 
+ 	if (WARN_ON_ONCE(offset + len > PAGE_SIZE))
+@@ -3815,10 +4073,10 @@ static int __kvm_write_guest_page(struct kvm_plane *plane, struct kvm *kvm,
+ 	if (kvm_is_error_hva(addr))
+ 		return -EFAULT;
+ 
+-	if (!kvm_mem_attributes_may_write(kvm_plane_get_memory_attributes(plane, gfn)))
+-		return -EFAULT;
+-
+-	r = __copy_to_user((void __user *)addr + offset, data, len);
++	fidx = kvm_attr_fence_enter(kvm);
++	r = !kvm_mem_attributes_may_write(kvm_plane_get_memory_attributes(plane, gfn)) ?
++	    -EFAULT : __copy_to_user((void __user *)addr + offset, data, len);
++	kvm_attr_fence_exit(kvm, fidx);
+ 	if (r)
+ 		return -EFAULT;
+ 	mark_page_dirty_in_slot(kvm, memslot, gfn);
+@@ -3998,9 +4256,10 @@ int kvm_gfn_to_hva_cache_init(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_gfn_to_hva_cache_init);
+ 
+-int kvm_write_guest_offset_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+-				  void *data, unsigned int offset,
+-				  unsigned long len)
++static int __kvm_write_guest_offset_cached(struct kvm *kvm,
++					  struct gfn_to_hva_cache *ghc,
++					  void *data, unsigned int offset,
++					  unsigned long len)
+ {
+ 	struct kvm_memslots *slots;
+ 	int r;
+@@ -4027,6 +4286,21 @@ int kvm_write_guest_offset_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ 
+ 	return 0;
+ }
++
++/*
++ * The generation check validates the attributes the cache was set up
++ * against; it and the copy form one attribute-fence window.
++ */
++int kvm_write_guest_offset_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
++				  void *data, unsigned int offset,
++				  unsigned long len)
++{
++	int fidx = kvm_attr_fence_enter(kvm);
++	int r = __kvm_write_guest_offset_cached(kvm, ghc, data, offset, len);
++
++	kvm_attr_fence_exit(kvm, fidx);
++	return r;
++}
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_write_guest_offset_cached);
+ 
+ int kvm_write_guest_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+@@ -4036,9 +4310,10 @@ int kvm_write_guest_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_write_guest_cached);
+ 
+-int kvm_read_guest_offset_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+-				 void *data, unsigned int offset,
+-				 unsigned long len)
++static int __kvm_read_guest_offset_cached(struct kvm *kvm,
++					  struct gfn_to_hva_cache *ghc,
++					  void *data, unsigned int offset,
++					  unsigned long len)
+ {
+ 	struct kvm_memslots *slots;
+ 	int r;
+@@ -4064,6 +4339,21 @@ int kvm_read_guest_offset_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+ 
+ 	return 0;
+ }
++
++/*
++ * The generation check validates the attributes the cache was set up
++ * against; it and the copy form one attribute-fence window.
++ */
++int kvm_read_guest_offset_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
++				  void *data, unsigned int offset,
++				  unsigned long len)
++{
++	int fidx = kvm_attr_fence_enter(kvm);
++	int r = __kvm_read_guest_offset_cached(kvm, ghc, data, offset, len);
++
++	kvm_attr_fence_exit(kvm, fidx);
++	return r;
++}
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_read_guest_offset_cached);
+ 
+ int kvm_read_guest_cached(struct kvm *kvm, struct gfn_to_hva_cache *ghc,
+@@ -5249,8 +5539,14 @@ out_free1:
+ 		if (copy_from_user(&state, argp, sizeof(state)))
+ 			goto out;
+ 		r = -EINVAL;
+-		if (state > KVM_PLANE_RUN_STATE_KERNEL_STOPPED)
++		if (state > KVM_PLANE_RUN_STATE_RESET)
+ 			goto out;
++		if (state == KVM_PLANE_RUN_STATE_RESET) {
++			if (!vcpu->plane_level)
++				goto out;
++			kvm_arch_vcpu_plane_reset(vcpu);
++			state = KVM_PLANE_RUN_STATE_STOPPED;
++		}
+ 		if (state == KVM_PLANE_RUN_STATE_RUNNABLE) {
+ 			kvm_vcpu_set_plane_runnable(vcpu);
+ 		} else {
+@@ -5531,6 +5827,16 @@ static struct file_operations kvm_plane_fops = {
+ 	KVM_COMPAT(kvm_plane_ioctl),
+ };
+ 
++/*
++ * True when the planes are privilege levels where a HIGHER plane preempts
++ * a lower one on the same vCPU (Hyper-V VTLs).  SEV-SNP VMPLs keep the
++ * default.
++ */
++bool __weak kvm_arch_planes_are_vtls(struct kvm *kvm)
++{
++	return false;
++}
++
+ void kvm_vcpu_set_plane_runnable(struct kvm_vcpu *vcpu)
+ {
+ 	/*
+@@ -5543,6 +5849,8 @@ void kvm_vcpu_set_plane_runnable(struct kvm_vcpu *vcpu)
+ 	vcpu->plane_state = RUNNABLE;
+ 	vcpu->common->plane_switch = true;
+ 	kvm_make_request(KVM_REQ_PLANE_RESCHED, vcpu);
++	if (!vcpu->plane_level)
++		vcpu->common->plane0_runnable_ip = _RET_IP_;
+ }
+ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_vcpu_set_plane_runnable);
+ 
+@@ -5550,6 +5858,10 @@ void __weak kvm_arch_vcpu_plane_stopped(struct kvm_vcpu *vcpu)
+ {
+ }
+ 
++void __weak kvm_arch_vcpu_plane_reset(struct kvm_vcpu *vcpu)
++{
++}
++
+ void kvm_vcpu_set_plane_stopped(struct kvm_vcpu *vcpu)
+ {
+ 	vcpu->plane_state = STOPPED;
+@@ -5564,6 +5876,39 @@ struct kvm_vcpu *kvm_vcpu_select_plane(struct kvm_vcpu *vcpu)
+ 	struct kvm_vcpu *ret = NULL;
+ 	unsigned i;
+ 
++	if (kvm_arch_planes_are_vtls(vcpu->kvm)) {
++		/*
++		 * A higher VTL preempts a lower one on the same VP (TLFS
++		 * 15.2.4): never let a stray RUNNABLE plane 0 starve a
++		 * RUNNABLE VTL1, e.g. one mid-way through an IPI handler
++		 * that another VP is spinning on.
++		 */
++		for (i = KVM_MAX_PLANES; i-- > 0; ) {
++			if (common->vcpus[i] &&
++			    common->vcpus[i]->plane_state == RUNNABLE) {
++				ret = common->vcpus[i];
++				break;
++			}
++		}
++		if (ret) {
++			/*
++			 * Plane 0 RUNNABLE next to a RUNNABLE higher plane
++			 * at selection time is an ordering bug (a VP is in
++			 * one VTL; the VMM's own switches never enter
++			 * KVM_RUN in between).  Name the path that did it.
++			 */
++			if (ret->plane_level &&
++			    common->vcpus[0]->plane_state == RUNNABLE)
++				pr_warn_ratelimited("kvm: vcpu %d: plane 0 RUNNABLE under RUNNABLE plane %u, set by %pS\n",
++						    vcpu->vcpu_id, ret->plane_level,
++						    (void *)common->plane0_runnable_ip);
++			WRITE_ONCE(common->current_vcpu, ret);
++			common->plane_switch = false;
++			return ret;
++		}
++		/* Nothing RUNNABLE: the plane-0 fallback below, unchanged. */
++	}
++
+ 	for (i = 0; i < KVM_MAX_PLANES; i++) {
+ 		if (common->vcpus[i] == NULL)
+ 			continue;
